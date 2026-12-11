@@ -942,3 +942,51 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
 7. **高精度地面**（原版 `WorldGround.cs` + `LampBake.cs`）：从场景烘焙地面高度，
    比逐帧射线准，但工程量大。**这是 IK 手感真正的天花板** —— 台阶边缘那点残余抖动，
    靠碰撞射线是解决不完的。
+
+---
+
+## 9. 发布 / 插件源（踩过的坑）
+
+### 9.1 `repo.json` 的字段名 —— 写错不报错，只在安装时炸
+
+Dalamud 认的是三个字段，**不是**老式的单个 `DownloadLink`：
+
+```
+DownloadLinkInstall / DownloadLinkUpdate / DownloadLinkTesting
+```
+
+写成单个 `DownloadLink` 时：插件**能正常列在列表里**（因为 Name/AssemblyVersion/Description 都对），
+但点「安装」时 Dalamud 拿不到下载地址 → 直接「安装失败」，且不告诉你为什么。
+这就是 0.8.15.0 第一次发布时两个源都装不上的原因。
+
+对照样本：本机真的装得上过的原版 `FFXIV-repo.json`（`LW-src/` 下），17 个字段：
+
+```
+Author / Name / InternalName / AssemblyVersion / Punchline / Description / RepoUrl / Tags /
+ApplicableVersion / DalamudApiLevel / LoadRequiredState / LoadSync / AcceptsFeedback /
+DownloadLinkInstall / DownloadLinkUpdate / DownloadLinkTesting / LastUpdate
+```
+
+### 9.2 jsDelivr 的两个缓存面
+
+- **标签地址**（`@v0.8.15.0`）不可变，缓存是好事 → 下载地址一律用标签。
+- **分支地址**（`@main`）缓存约 12 小时 → `repo.json` 自己必须走分支，
+  所以每次改完 `repo.json` 要清缓存：
+
+  ```
+  https://purge.jsdelivr.net/gh/MISAEKU/lwlite@main/repo.json
+  ```
+
+  不清的话 raw 是新内容、jsDelivr 还是旧的，会出现「一个地址能装一个不能装」的假象。
+
+### 9.3 Dalamud 自己也会缓存第三方仓库的 json
+
+改完仓库后必须：删掉那一行自定义源 → **重启游戏** → 再加回来。
+光删再加不重启，Dalamud 内存里还是旧 json。
+
+### 9.4 本机 git push 会随机 502
+
+环境里有系统代理（`127.0.0.1:61194`，`WORKBUDDY_PROXY_SOURCE=system`），
+`git push` 偶发 `CONNECT tunnel failed, response 502` 或 `schannel: server closed abruptly`。
+**不是权限问题也不是仓库问题**，重试即可（同一命令第二次就好）。
+验证推送结果不要用 `git fetch`（一样会挂），改用 HTTP 直接拉 raw 文件比对内容。
