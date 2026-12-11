@@ -1,5 +1,15 @@
 # Lightwarden Lite
 
+> **自用项目（personal use only）**
+>
+> 这是一个**给自己用**的插件，不是正式发布的产品。它的做法、偏移表、形状表、参数语义
+> 大量参考并**使用了 [Lightwarden](https://github.com/hbyunjoe/FFXIV-Lightwarden) 的部分源码与数据结构**
+> （作者 hbyunjoe，AGPL-3.0）。本仓库与原作者**没有任何关系**，不是它的官方分支，也不代表它的质量或立场。
+>
+> 公开只是为了方便自己多台机器安装、以及不违反 AGPL-3.0 的源码可得性要求；
+> **不提供任何保证，不接 issue 承诺，不建议别人日常使用**。如果你想要完整、稳定、被维护的版本，
+> 请去装原版 Lightwarden。
+
 把 [Lightwarden](https://github.com/hbyunjoe/FFXIV-Lightwarden) 的那套图形 overhaul 搬进一个 Dalamud 插件里。
 **不接管任何像素**：能写游戏自身状态的（光照方向、阴影图尺寸、脚的位置）就直接写游戏状态；
 必须在 GPU 上画的（体积云、盔甲反射、软阴影、水面反射）就只往 ReShade add-on 的共享内存里喂参数。
@@ -7,6 +17,26 @@
 国服环境开发（XIVLauncherCN / Dalamud API 15）。
 
 ---
+
+## 安装（作为第三方插件源）
+
+Dalamud 设置 → **实验性（Experimental）** → **自定义插件仓库 / Custom Plugin Repositories** → 加一行：
+
+```
+https://raw.githubusercontent.com/MISAEKU/lwlite/main/repo.json
+```
+
+国内如果 raw 打不开，用镜像（内容相同）：
+
+```
+https://cdn.jsdelivr.net/gh/MISAEKU/lwlite@main/repo.json
+```
+
+然后到插件列表里搜 `Lightwarden Lite` 安装。
+
+**前提**：需要自备 ReShade add-on（`Lightwarden.addon64`，原版自带）。本仓库**不分发**它，
+也不分发任何游戏本体文件 —— 没有它，云 / 盔甲反射 / 水面 / 软阴影这些都不会出现，
+只有太阳方向、阴影图尺寸、台阶、IK 仍然有效。
 
 ## 它做什么
 
@@ -74,16 +104,24 @@ dotnet build -c Release -p:DalamudDevDir="C:\path\to\Hooks\dev\" -p:DevPluginsDi
 /lwlite report | hud | ui               诊断报告 / 状态牌 / 设置窗口
 ```
 
-## 许可证与来源
+## 许可证与来源（重要）
 
 **AGPL-3.0**（见 `LICENSE`）。
 
-本项目是 Lightwarden（作者 hbyunjoe，AGPL-3.0）的**派生作品**：
-共享内存布局（`SharedLayout` 的偏移表）、逐天气形状表、云的三层缓动、装备/角色/水面的参数语义与回执位义，
-都是从其公开源码逐项对照抄来的。原项目：<https://github.com/hbyunjoe/FFXIV-Lightwarden>
+本项目**使用了 Lightwarden 的部分代码与数据结构**（作者 hbyunjoe，AGPL-3.0）：
+共享内存布局（`SharedLayout` 的偏移表）、逐天气形状表、云的三层缓动、
+装备 / 角色 / 水面的参数语义与回执位义，都是从其公开源码逐项对照照抄的；
+`Game/AtmosClouds.cs`、`Game/AtmosGear.cs`、`Game/ShadowBridge.cs` 里的表与偏移可以直接对照原版源码验证。
 
-本仓库**不包含**原版闭源的 ReShade add-on（`Lightwarden.addon64`），也不包含游戏本体文件。
+原项目：<https://github.com/hbyunjoe/FFXIV-Lightwarden>
+
+按 AGPL-3.0，本仓库以同一许可证公开，且**不收取任何费用**。如果你再分发编译好的插件，
+请一并提供本仓库源码（或指向它的链接）。
+
+本仓库**不包含**原版闭源的 ReShade add-on（`Lightwarden.addon64`），也不包含任何游戏本体文件 ——
+那部分不在 AGPL 范围内，也不在本仓库授权范围内。
 
 ## 免责
 
-会修改游戏内存与游戏自己的状态。只用在你自己的账号上，风险自负；不用于商业用途。
+这是一个**自用**插件：会修改游戏内存与游戏自己的状态。只用在你自己的账号上，风险自负；
+不用于商业用途；不保证能用、不保证不崩。原作者与本仓库作者都不为你的使用后果负责。
