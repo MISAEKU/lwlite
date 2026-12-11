@@ -1,0 +1,58 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <Platforms>x64</Platforms>
+    <PlatformTarget>x64</PlatformTarget>
+    <LangVersion>latest</LangVersion>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <AssemblyName>LightwardenLite</AssemblyName>
+    <RootNamespace>LightwardenLite</RootNamespace>
+    <Version>0.8.15.0</Version>
+    <AssemblyVersion>0.8.15.0</AssemblyVersion>
+    <FileVersion>0.8.15.0</FileVersion>
+    <Company>local</Company>
+    <Product>Lightwarden Lite</Product>
+    <Description>按 Lightwarden 插件源码重做：真实太阳方向 + 太阳滑行 + 阴影图尺寸 + 台阶平滑 + 足部 IK。只写游戏自己的状态，不接管像素。</Description>
+    <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+    <ProduceReferenceAssembly>false</ProduceReferenceAssembly>
+    <DebugType>none</DebugType>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+    <NoWarn>CS1591;NU1701</NoWarn>
+  </PropertyGroup>
+
+  <PropertyGroup>
+    <!-- 默认值是本机的；别处构建用 -p:DalamudDevDir=... -p:DevPluginsDir=... 覆盖，不必改文件 -->
+    <DalamudDevDir Condition="'$(DalamudDevDir)' == ''">C:\Users\26256\AppData\Roaming\XIVLauncherCN\addon\Hooks\dev\</DalamudDevDir>
+    <DevPluginsDir Condition="'$(DevPluginsDir)' == ''">C:\Users\26256\AppData\Roaming\XIVLauncherCN\devPlugins\LightwardenLite\</DevPluginsDir>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Reference Include="Dalamud">
+      <HintPath>$(DalamudDevDir)Dalamud.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="Dalamud.Bindings.ImGui">
+      <HintPath>$(DalamudDevDir)Dalamud.Bindings.ImGui.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="FFXIVClientStructs">
+      <HintPath>$(DalamudDevDir)FFXIVClientStructs.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="TerraFX.Interop.Windows">
+      <HintPath>$(DalamudDevDir)TerraFX.Interop.Windows.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="Newtonsoft.Json">
+      <HintPath>$(DalamudDevDir)Newtonsoft.Json.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="InteropGenerator.Runtime">
+      <HintPath>$(DalamudDevDir)InteropGenerator.Runtime.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+  </ItemGroup>
+
+</Project>

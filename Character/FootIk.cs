@@ -1,0 +1,1297 @@
+using System;
+using System.Collections.Generic;
+using System.Numerics;
+using System.Threading;
+using Dalamud.Hooking;
+using Dalamud.Plugin.Services;
+using FFXIVClientStructs.FFXIV.Client.Game.Character;
+using FFXIVClientStructs.FFXIV.Client.Game.Object;
+using FFXIVClientStructs.FFXIV.Common.Component.BGCollision;
+using FFXIVClientStructs.Havok.Animation.Rig;
+using FFXIVClientStructs.Havok.Common.Base.Math.QsTransform;
+using CharacterBase = FFXIVClientStructs.FFXIV.Client.Graphics.Scene.CharacterBase;
+using SceneObjectType = FFXIVClientStructs.FFXIV.Client.Graphics.Scene.ObjectType;
+using RenderSkeleton = FFXIVClientStructs.FFXIV.Client.Graphics.Render.Skeleton;
+using GameObjectKind = FFXIVClientStructs.FFXIV.Client.Game.Object.ObjectKind;
+using CsCharacter = FFXIVClientStructs.FFXIV.Client.Game.Character.Character;
+
+namespace LightwardenLite.Character;
+
+/// <summary>
+/// 足部 IK —— 原版 Lightwarden 的 <c>FootIk</c>（plugin/FootIk.cs，AGPL v3）移植。
+///
+/// 上一版为什么"完全没生效"，三个根因全在这个文件里：
+///
+///   ① **骨链找错。** 人形骨架是 <c>j_asi_a → j_asi_b → j_asi_d → j_asi_e</c>
+///      （髋 → 膝 → 踝 → 趾）。我上一版用 asi_a/b/c，而 asi_c 只是中间骨，
+///      所以报告里"小腿长 0.047 m" —— 两骨解算拿到的是错的腿，解出来必然是垃圾。
+///
+///   ② **写回方式不对。** 在 IFramework.Update 里改骨骼会被下一次动画采样直接覆盖；
+///      必须在游戏的 anim.update 钩子里、<c>Original</c> 跑完之后写。写回要走 Havok 自己的
+///      <c>AccessBoneModelSpace(Propagate)</c> → <c>GetSyncedPoseLocalSpace()</c>，
+///      不能手改 InSync 标志位（Havok 不认，下一帧就丢）。
+///
+///   ③ **缺了落脚状态机。** 见 <see cref="FootPlan"/>。
+///
+/// 相对原版删掉的部分：屏幕空间深度查询（FeetBridge/GroundCache，要 ReShade 插件端配合）、
+/// 过场动画专用通道（FootIkCut）、高精度地面烘焙（WorldGround）、台阶平滑（StepSmoother）。
+/// 剩下的纯靠游戏自己的碰撞体射线（<c>BGCollisionModule.RaycastMaterialFilter</c>），不依赖任何外部程序。
+/// </summary>
+internal sealed unsafe class FootIk : IDisposable
+{
+    private delegate void AnimUpdateDelegate(nint a1, nint a2);
+    private Hook<AnimUpdateDelegate>? hook;
+    private bool tried;
+
+    public string Status { get; private set; } = "未启动";
+    public bool Failed { get; private set; }
+    public bool Hooked => hook != null;
+    public long HookCalls { get; private set; }
+
+    /// <summary>
+    /// 动画更新的特征码，从最严到最松。
+    ///
+    /// 原版只给了最严的那一条（对全局服 7.58hf1 校验过）。国服是另一个 build，
+    /// 指令调度可能不同 —— 一条都命中不了就整块功能静默失效，看起来和"没实现"一样。
+    /// 所以退而求其次用更短的前缀；命中之后仍然要逐字节核对非通配位，核对不过就明确报错。
+    /// </summary>
+    private static readonly string[] AnimSigs =
+    {
+        "48 89 5C 24 ?? 48 89 74 24 ?? 57 48 83 EC 30 F3 0F 10 81 ?? ?? ?? ?? 48 8B FA",
+        "48 89 5C 24 ?? 48 89 74 24 ?? 57 48 83 EC 30 F3 0F 10 81 ?? ?? ?? ??",
+        "57 48 83 EC 30 F3 0F 10 81 ?? ?? ?? ?? 48 8B FA",
+        "48 89 5C 24 ?? 48 89 74 24 ?? 57 48 83 EC 30",
+    };
+
+    /// <summary>
+    /// **主锚点**（0.8.5 起）：`mov rdi,rdx; mov rsi,[rip+disp32]`，全 .text 只命中一处（RVA 0xD4877）。
+    ///
+    /// 为什么它能替代前面那些：这台机器上运行时会把函数开头整段换成经指针槽的间接跳转桩
+    /// （实测 `0xD4860` 在活内存里是 `FF 24 25 20 28 00 40 90 90 90`，磁盘文件里却是
+    /// `48 89 5C 24 08 48 89 74 24 10`），于是任何含"序言 / F3 0F 10 81"的特征码全部失守。
+    /// 但 `0xD4877` 这句不在被替换的区间里，文件与活内存完全一致（实测两边都是
+    /// `48 8B FA 48 8B 35 9F 8D 82 02 48`），而且全 .text 唯一。
+    /// </summary>
+    private const string SurviveAnchor = "48 8B FA 48 8B 35 ?? ?? ?? ?? 48";
+
+    /// <summary>
+    /// 函数**中段**的锚点 —— `movss xmm0,[rcx+disp32]; mov rdi,rdx; mov rsi,[rip+disp32]`。
+    /// 文件形态下全 .text 唯一（RVA 0xD486F）。运行时如果入口没被替换，这条最严。
+    /// </summary>
+    private const string BodyAnchor = "F3 0F 10 81 ?? ?? ?? ?? 48 8B FA 48 8B 35";
+
+    /// <summary>宽松锚点：只留到 `mov rdi,rdx`。配合反查 + 校验，作为第二道。</summary>
+    private const string LooseAnchor = "F3 0F 10 81 ?? ?? ?? ?? 48 8B FA";
+
+    /// <summary>真正的动画更新函数序言，**一个字节都不通配**（用来认身份，不作为搜索条件）。</summary>
+    private const string AnimPrologue = "48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 30 F3 0F 10 81";
+
+    /// <summary>
+    /// 判断「这一坨起始于 <paramref name="start"/>、长 <paramref name="size"/> 的代码」是不是动画更新函数。
+    /// 由 <see cref="LightwardenLite.Game.SigScan.TryByAnchor"/> 在反查之后回调。
+    ///
+    /// 注意这里**不能用带 ?? 的宽序言**：0x40190 那个无关函数的序言是
+    /// `48 89 5C 24 08 48 89 74 24 18 57 48 83 EC 30` —— 只有第 7 个字节不同，
+    /// 用 `74 24 ??` 一宽就把两件事混成一件事，等于把 0.8.3 的坑又埋回去。
+    /// </summary>
+    private static bool AcceptAnimFunction(nint start, int size)
+    {
+        // 原版这个函数只有 0x6D 长；给它一个宽一点的窗，但不接受"一整个大函数"。
+        if (size < 0x40 || size > 0x300) return false;
+
+        // ① 中段那句「mov rdi,rdx; mov rsi,[rip+..]」—— 全 .text 唯一，入口被替换成跳转桩后它还在。
+        if (LightwardenLite.Game.SigScan.Contains(start, size, SurviveAnchor)) return true;
+
+        // ② 更严的版本（连前面那句 movss 一起）—— 入口没被替换时成立。
+        if (LightwardenLite.Game.SigScan.Contains(start, size, BodyAnchor)) return true;
+
+        // ③ 序言原封不动也认 —— 但必须是逐字节相符的完整序言，一个 ?? 都不能有。
+        return LightwardenLite.Game.SigScan.StartsWith(start, AnimPrologue);
+    }
+
+    /// <summary>
+    /// 诊断输出（<c>/lwlite ik sig</c>）：把四条特征码的命中、几个关键 RVA 的字节、
+    /// 以及"那儿是不是被留下了跳转"一次打全。
+    /// </summary>
+    public static string SigReport()
+    {
+        var sb = new System.Text.StringBuilder();
+        sb.Append(LightwardenLite.Game.SigScan.Describe(
+            new[] { SurviveAnchor, BodyAnchor, LooseAnchor }, 0xD4860, 0xD4877, 0xD486A, 0x40190));
+        sb.Append('\n');
+        if (LightwardenLite.Game.SigScan.FunctionOf(0xD4860, out var f, out var sz))
+            sb.Append($"  0xD4860（长 0x{sz:X}）能当动画更新函数用吗：")
+              .Append(AcceptAnimFunction(f, sz) ? "能（校验通过）" : "不能（校验不过）");
+        else sb.Append("  0xD4860 不在 .pdata 里");
+        return sb.ToString().TrimEnd();
+    }
+
+    /// <summary>命中的是第几条特征码（诊断用）。</summary>
+    public int SigIndex { get; private set; } = -1;
+
+    /// <summary>手动指定钩子 RVA（0 = 自动定位）。由 <see cref="Retry"/> 设置。</summary>
+    public long ForceRva { get; private set; }
+
+    /// <summary>
+    /// 换一个地址重装钩子（<c>/lwlite ik addr &lt;RVA&gt;</c>）。先拆旧的，再从头走一遍定位。
+    /// 手动指定时不做特征校验，只按 .pdata 查该 RVA 所属函数的起点 —— 这是"自动定位挑错层次"时的逃生门。
+    /// </summary>
+    public string Retry(long rva)
+    {
+        try { hook?.Dispose(); } catch { }
+        hook = null;
+        tried = false;
+        Failed = false;
+        SigIndex = -1;
+        ForceRva = rva;
+        return EnsureHook() ? "钩子已重装：" + Status : "重装失败：" + Status;
+    }
+
+    /// <summary>把 "48 89 ?? .." 拆成字节数组和通配掩码。</summary>
+    private static (byte[] Bytes, bool[] Known) ParsePattern(string pattern)
+    {
+        var parts = pattern.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        var bytes = new byte[parts.Length];
+        var known = new bool[parts.Length];
+        for (var i = 0; i < parts.Length; i++)
+        {
+            if (parts[i] == "??" || parts[i] == "?") { known[i] = false; continue; }
+            bytes[i] = Convert.ToByte(parts[i], 16);
+            known[i] = true;
+        }
+        return (bytes, known);
+    }
+
+    public const float StandSpeed = 0.3f, WalkSpeed = 1.0f;
+    public const float RayAbove = 0.9f, RayLength = 1.6f;
+    public const int MaxOthers = 10;
+    public const float OthersRange = 20f;
+    public const float StandingHip = 0.78f, StandingAnkle = 0.12f;
+
+    private volatile bool active;
+    private bool others;
+    private bool walking;
+    private bool emotesOn;
+    private float skirtFollow = 0.7f;
+    private long frame;
+    private float frameDt = 1f / 60f;
+    private int frameThread = -1;
+    private long solvedFrame = -1;
+    private int callsThisFrame;
+    private long hookCalls;
+    private GameObject* player;
+    private bool playerAloft;
+
+    public int Characters { get; private set; }
+    public int Adjusting { get; private set; }
+    public float LargestLift { get; private set; }
+    public float LargestDrop { get; private set; }
+    public int RaysLastFrame { get; private set; }
+    public int CallsPerFrame { get; private set; }
+    public long Solved { get; private set; }
+    public int WalkingNow { get; private set; }
+    public bool OffThread { get; private set; }
+    public int KeptOf { get; private set; }
+    public int KeptOk { get; private set; }
+
+    // ── 漏斗计数：从"每帧被调用"一路数到"真的写了骨头" ────────────────────
+    // 用户反复说"不生效"，而这条链上有七道闸门。任何一道关着，结果都一样是"没反应"。
+    // 所以每一道都数。一条 /lwlite ik 就能看出卡在哪。
+    public long FrameCalls { get; private set; }        // ① Frame 被调用
+    public long PoseOk { get; private set; }            // ② 拿到人形骨架 + 骨映射
+    public long EligibleSeen { get; private set; }      // ③ 判定为可接管（含入队判定）
+    public long SolveCalls { get; private set; }        // ④ 每帧解算都被调了
+    public long PlanActive { get; private set; }        // ⑤ 落脚计划权重 W > 0
+    public long ShiftSignificant { get; private set; }  // ⑥ 算出了超过阈值的修正量
+    public long WroteBones { get; private set; }        // ⑦ 真的写了骨骼
+
+    /// <summary>诊断用放大倍数：把修正量乘上去，好让人在楼梯上一眼看见到底动没动。</summary>
+    internal float DebugBoost = 1f;
+
+    /// <summary>
+    /// 诊断用：给**左脚**的地面高度加一个假的偏移（米）。
+    ///
+    /// 这是比 <see cref="ForceTestAt"/> 更有说服力的测试 —— 它不绕任何一条路径，
+    /// 只是把"左脚底下的地面"抬高 12 cm，然后让 <see cref="FootPlan"/>、
+    /// <see cref="LegIk"/>、写回全都照常跑。如果左脚抬起来了，就说明整条链是通的，
+    /// 平地上"没反应"只是因为**平地上确实没有要修的东西**。
+    /// </summary>
+    internal float DebugLift;
+
+    // 上一帧的实际数值，给 /lwlite ik 看"到底为什么不动"
+    public float LastGRoot { get; private set; } = float.NaN;
+    public float LastGHeelL { get; private set; } = float.NaN;
+    public float LastGHeelR { get; private set; } = float.NaN;
+    public float LastShiftL { get; private set; }
+    public float LastShiftR { get; private set; }
+    public float LastDrop { get; private set; }
+    public float LastW { get; private set; }
+    public float LastUpL { get; private set; } = float.NaN;
+
+    private int forceLeft;
+    private string? forceNote;
+
+    internal float RollStrength;
+    internal bool SoftKnee;
+    internal float Response = 1f;
+    internal bool RayFilter;
+    internal bool RootSeen;
+
+    /// <summary>被"去离群"拦下的地面读数次数（诊断用：这个数很大说明射线在台阶边缘反复擦边）。</summary>
+    public long Outliers { get; private set; }
+
+    private readonly object gate = new();
+    private readonly Dictionary<nint, Chara> chars = new();
+    private readonly Dictionary<nint, (int Count, BoneMap? Map)> maps = new();
+    private readonly List<(nint Key, float D2)> pick = new();
+    private readonly HashSet<nint> want = new();
+    private readonly List<nint> gone = new();
+    private float largestLift, largestDrop;
+    private int adjusting;
+    private int walkingNow;
+    private StepSmoother? smoother;
+    private IGameInteropProvider? interop;
+    private ISigScanner? scanner;
+    private nint hookedAt;
+    private nint forceTargetAddr;
+    private bool forceReportPending;
+    private Vector3? forceBaseA;
+
+    private sealed class BoneMap
+    {
+        public int Count;
+        public readonly int[] Thigh = new int[2], Knee = new int[2], Foot = new int[2], Toe = new int[2];
+        public readonly int[] SkirtF = { -1, -1 }, SkirtS = { -1, -1 };
+        public float StandAnkle;
+        public float LegLength;
+        public float StandToe = float.NaN;
+        public Vector3 Forward = Vector3.UnitZ;
+    }
+
+    private sealed class Chara
+    {
+        public uint EntityId;
+        public ushort Index;
+        public StepState? Steps;
+        public readonly FootPlan Plan = new();
+        public bool Eligible;
+        public float SpeedWeight, Speed;
+        public Vector3 LastPos;
+        public bool HavePos;
+        public readonly Vector3[] RayAt = new Vector3[5];
+        public readonly float[] Ground = new float[5];
+
+        /// <summary>根底下"真正的地面"的第二意见（两只脚打到的地面里最低的那个）；原版这里是屏幕深度。</summary>
+        public float GroundSeen = float.NaN;
+        public readonly Vector3[] Normal = { Vector3.UnitY, Vector3.UnitY, Vector3.UnitY, Vector3.UnitY, Vector3.UnitY };
+        public readonly int[] RayAge = new int[5];
+        public readonly bool[] RayDone = new bool[5];
+        public readonly int[] RayRejects = new int[5];
+        public float SpanL, SpanR;
+        public bool HaveRays;
+        public Vector2 Vel;
+        public Vector2 Grad;
+        public float Moving;
+        public readonly Vector3[] PrevAt = new Vector3[5];
+        public bool HavePrevAt;
+        public readonly Vector3[] FootW = new Vector3[2];
+        public readonly float[] FootSpeed = { float.NaN, float.NaN };
+        public long FootWFrame = -10;
+        public bool Wrote;
+        public nint WrotePose;
+        public int WroteBone;
+        public Quaternion WroteRot;
+        public long WroteFrame;
+    }
+
+    // ── 钩子 ──────────────────────────────────────────────────────────────────
+
+    /// <summary>由 Plugin 在构造时调一次，好让钩子能脱离每帧循环单独安装（强制测试需要）。</summary>
+    public void Attach(IGameInteropProvider gameInterop, ISigScanner sigScanner)
+    {
+        interop = gameInterop;
+        scanner = sigScanner;
+    }
+
+    private bool EnsureHook()
+    {
+        if (hook != null) return true;
+        if (tried) return false;
+        if (interop == null || scanner == null) { Status = "未接到游戏服务（插件还没初始化完）"; return false; }
+        tried = true;
+        try
+        {
+            nint at = 0;
+            var how = "";
+            SigIndex = -1;
+
+            // ⓪ 手动指定（/lwlite ik addr <RVA>）：运行时不认任何特征码，只按 .pdata 查这个 RVA 所属函数。
+            //    留着这条路是因为这台机器上函数的开头被运行时换成了间接跳转桩，
+            //    万一自动定位挑错了层次，可以在游戏里一个一个试，不用重新编译。
+            if (ForceRva > 0 && LightwardenLite.Game.SigScan.FunctionOf(ForceRva, out var ff, out var szf))
+            {
+                at = ff;
+                how = $"手动指定 RVA 0x{ForceRva:X} → 函数 0x{LightwardenLite.Game.SigScan.Rva(ff):X}"
+                    + $"（长 0x{szf:X}，校验：" + (AcceptAnimFunction(ff, szf) ? "通过" : "未通过") + "）";
+            }
+            // ① 首选：主锚点（全 .text 唯一，入口被换成跳转桩也不受影响）→ .pdata 反查函数起点。
+            else if (LightwardenLite.Game.SigScan.TryByAnchor(SurviveAnchor, AcceptAnimFunction, out var fs1, out var n1))
+            {
+                at = fs1;
+                how = "主锚点（" + n1 + "）";
+            }
+            // ② 次选：更严的中段锚点（入口没被替换时成立）。
+            else if (LightwardenLite.Game.SigScan.TryByAnchor(BodyAnchor, AcceptAnimFunction, out var fs1b, out var n1b))
+            {
+                at = fs1b;
+                how = "中段锚点（" + n1b + "）";
+            }
+            // ③ 再次：这个 exe（国服当前 build）里它固定是 RVA 0xD4860。
+            //    直取不是"盲挂"—— 必须过 .pdata 查表 + AcceptAnimFunction 校验；
+            //    将来游戏更新把那块代码改了，校验不通过，就不会挂到错地方去。
+            else if (LightwardenLite.Game.SigScan.Known(0xD4860, AcceptAnimFunction, out var fs0, out var sz0))
+            {
+                at = fs0;
+                how = $"内建 RVA 0xD4860 → 函数 0x{LightwardenLite.Game.SigScan.Rva(fs0):X}（长 0x{sz0:X}，已校验）";
+            }
+            // ④ 再次：宽松锚点，同样靠 .pdata + 校验挑。
+            else if (LightwardenLite.Game.SigScan.TryByAnchor(LooseAnchor, AcceptAnimFunction, out var fs2, out var n2))
+            {
+                at = fs2;
+                how = "宽松锚点（" + n2 + "）";
+            }
+            // ④ 兜底：老的四条特征码，逐条自扫；命中后一律折回它所属函数的起点再校验。
+            //    绝不直接拿命中地址去挂钩 —— 0.8.3 就是拿第 4 条那个宽匹配的 0x40190 挂的，
+            //    那是另一个函数（长 0x122，序言 74 24 18），游戏从来不调它。
+            else
+            {
+                for (var k = 0; k < AnimSigs.Length; k++)
+                {
+                    if (!LightwardenLite.Game.SigScan.TryScan(AnimSigs[k], out var raw)) continue;
+                    if (!LightwardenLite.Game.SigScan.FunctionOf(LightwardenLite.Game.SigScan.Rva(raw), out var f, out var sz)) continue;
+                    if (!AcceptAnimFunction(f, sz)) continue;
+                    at = f;
+                    SigIndex = k;
+                    how = $"第 {k + 1}/{AnimSigs.Length} 条特征码（RVA 0x{LightwardenLite.Game.SigScan.Rva(raw):X}）"
+                        + $"→ .pdata 函数起点 0x{LightwardenLite.Game.SigScan.Rva(f):X}（长 0x{sz:X}）";
+                    break;
+                }
+
+                if (at == 0 && LightwardenLite.Game.SigScan.TryScanAny(AnimSigs, scanner, out var raw2, out var hit2, out var how2))
+                {
+                    if (LightwardenLite.Game.SigScan.FunctionOf(LightwardenLite.Game.SigScan.Rva(raw2), out var f3, out var sz3)
+                        && AcceptAnimFunction(f3, sz3))
+                    {
+                        at = f3;
+                        SigIndex = hit2;
+                        how = $"{how2}（RVA 0x{LightwardenLite.Game.SigScan.Rva(raw2):X}）"
+                            + $"→ .pdata 函数起点 0x{LightwardenLite.Game.SigScan.Rva(f3):X}（长 0x{sz3:X}）";
+                    }
+                }
+            }
+
+            if (at == 0)
+            {
+                Status = "找不到游戏的动画更新函数 —— 锚点 + " + AnimSigs.Length + " 条特征码全都对不上"
+                         + "（自扫 PE、.pdata 反查、Dalamud 扫描器都试过）。已关闭。\n"
+                         + LightwardenLite.Game.SigScan.Describe(
+                               new[] { SurviveAnchor, BodyAnchor, LooseAnchor }, 0xD4860, 0xD4877, 0xD486A, 0x40190);
+                Plugin.Log.Warning("[LWLite] 足部IK: " + Status);
+                return false;
+            }
+
+            hookedAt = at;
+            hook = interop.HookFromAddress<AnimUpdateDelegate>(at, Detour);
+            hook.Enable();
+            Status = $"就绪（{how}，RVA 0x{LightwardenLite.Game.SigScan.Rva(at):X}）";
+
+            // 说明入口形态：这台机器上函数开头被运行时换成了 `jmp [0x4000282x]` 这样的间接跳转桩，
+            // 这不是异常（游戏自己就这么跑），而是"为什么按序言认函数永远认不出来"的原因。
+            var stub = LightwardenLite.Game.SigScan.StubInfo(at);
+            if (stub.Length > 0) Status += "｜入口 " + stub;
+
+            Plugin.Log.Information($"[LWLite] 足部IK: 已钩住游戏动画更新 @ 0x{at:X}（{how}，RVA 0x{LightwardenLite.Game.SigScan.Rva(at):X}）");
+            return true;
+        }
+        catch (Exception ex)
+        {
+            try { hook?.Dispose(); } catch { }
+            hook = null;
+            Status = "建立钩子失败：" + ex.Message;
+            Plugin.Log.Error(ex, "[LWLite] 足部IK: 钩子建立失败，本会话关闭");
+            return false;
+        }
+    }
+
+    private void Fail(Exception ex)
+    {
+        if (Failed) return;
+        Failed = true;
+        active = false;
+        Status = "出错后已停止：" + ex.GetType().Name + " " + ex.Message;
+        Plugin.Log.Error(ex, "[LWLite] 足部IK: 运行出错，本会话关闭");
+        try { Plugin.Print("[足部IK] 运行出错，本会话关闭：" + Status); } catch { }
+    }
+
+    // ── 骨架解析 ──────────────────────────────────────────────────────────────
+
+    /// <summary>人形骨架的腿骨名 —— 注意是 a / b / d / e，没有 c。</summary>
+    private static readonly byte[][] LegNames =
+    {
+        "j_asi_a_l"u8.ToArray(), "j_asi_b_l"u8.ToArray(), "j_asi_d_l"u8.ToArray(), "j_asi_e_l"u8.ToArray(),
+        "j_asi_a_r"u8.ToArray(), "j_asi_b_r"u8.ToArray(), "j_asi_d_r"u8.ToArray(), "j_asi_e_r"u8.ToArray(),
+    };
+
+    private static readonly byte[][] SkirtNames =
+    {
+        "j_sk_f_a_l"u8.ToArray(), "j_sk_f_a_r"u8.ToArray(), "j_sk_s_a_l"u8.ToArray(), "j_sk_s_a_r"u8.ToArray(),
+    };
+
+    private static bool NameIs(hkaBone* bones, int i, ReadOnlySpan<byte> name)
+    {
+        var p = (byte*)((nint)bones[i].Name.StringAndFlag & ~(nint)1);
+        if (p == null) return false;
+        for (var k = 0; k < name.Length; k++) if (p[k] != name[k]) return false;
+        return p[name.Length] == 0;
+    }
+
+    private BoneMap? MapOf(hkaSkeleton* sk)
+    {
+        var key = (nint)sk;
+        var n = sk->Bones.Length;
+        if (maps.TryGetValue(key, out var e) && e.Count == n)
+        {
+            if (e.Map == null) return null;
+            if (n > 0 && NameIs(sk->Bones.Data, e.Map.Foot[0], LegNames[2])) return e.Map;
+        }
+        if (maps.Count > 256) maps.Clear();
+        return Build();
+
+        BoneMap? Build()
+        {
+            BoneMap? r = null;
+            try
+            {
+                if (n < 8 || n > 4096 || sk->Bones.Data == null || sk->ParentIndices.Length != n || sk->ParentIndices.Data == null
+                    || sk->ReferencePose.Length != n || sk->ReferencePose.Data == null) { maps[key] = (n, null); return null; }
+
+                var idx = new int[8];
+                for (var j = 0; j < 8; j++) idx[j] = -1;
+                for (var i = 0; i < n; i++)
+                    for (var j = 0; j < 8; j++)
+                        if (idx[j] < 0 && NameIs(sk->Bones.Data, i, LegNames[j])) idx[j] = i;
+                for (var j = 0; j < 8; j++) if (idx[j] < 0) { maps[key] = (n, null); return null; }
+
+                var parents = sk->ParentIndices.Data;
+                for (var f = 0; f < 2; f++)
+                {
+                    if (!IsAncestor(parents, n, idx[f * 4 + 0], idx[f * 4 + 1])
+                        || !IsAncestor(parents, n, idx[f * 4 + 1], idx[f * 4 + 2])
+                        || parents[idx[f * 4 + 3]] != idx[f * 4 + 2]) { maps[key] = (n, null); return null; }
+                }
+
+                // 从参考姿势累出每根骨的模型空间位置（参考姿势是 T-pose，笔直，最适合量腿长）
+                var model = new (Vector3 P, Quaternion R, Vector3 S)[n];
+                for (var i = 0; i < n; i++)
+                {
+                    var l = sk->ReferencePose.Data[i];
+                    var lp = new Vector3(l.Translation.X, l.Translation.Y, l.Translation.Z);
+                    var lr = new Quaternion(l.Rotation.X, l.Rotation.Y, l.Rotation.Z, l.Rotation.W);
+                    var ls = new Vector3(l.Scale.X, l.Scale.Y, l.Scale.Z);
+                    int p = parents[i];
+                    if (p < 0 || p >= i) model[i] = (lp, lr, ls);
+                    else
+                    {
+                        var (pp, pr, ps) = model[p];
+                        model[i] = (pp + Vector3.Transform(lp * ps, pr), Quaternion.Normalize(pr * lr), ps * ls);
+                    }
+                }
+
+                r = new BoneMap { Count = n };
+                for (var f = 0; f < 2; f++)
+                {
+                    r.Thigh[f] = idx[f * 4 + 0];
+                    r.Knee[f] = idx[f * 4 + 1];
+                    r.Foot[f] = idx[f * 4 + 2];
+                    r.Toe[f] = idx[f * 4 + 3];
+                }
+
+                for (var i = 0; i < n; i++)
+                {
+                    if (r.SkirtF[0] < 0 && NameIs(sk->Bones.Data, i, SkirtNames[0])) r.SkirtF[0] = i;
+                    else if (r.SkirtF[1] < 0 && NameIs(sk->Bones.Data, i, SkirtNames[1])) r.SkirtF[1] = i;
+                    else if (r.SkirtS[0] < 0 && NameIs(sk->Bones.Data, i, SkirtNames[2])) r.SkirtS[0] = i;
+                    else if (r.SkirtS[1] < 0 && NameIs(sk->Bones.Data, i, SkirtNames[3])) r.SkirtS[1] = i;
+                }
+                for (var f = 0; f < 2; f++)
+                {
+                    if (r.SkirtF[f] >= 0 && (IsAncestor(parents, n, r.Thigh[0], r.SkirtF[f]) || IsAncestor(parents, n, r.Thigh[1], r.SkirtF[f]))) r.SkirtF[f] = -1;
+                    if (r.SkirtS[f] >= 0 && (IsAncestor(parents, n, r.Thigh[0], r.SkirtS[f]) || IsAncestor(parents, n, r.Thigh[1], r.SkirtS[f]))) r.SkirtS[f] = -1;
+                }
+
+                var leg = 0f;
+                var stand = 0f;
+                for (var f = 0; f < 2; f++)
+                {
+                    leg += Vector3.Distance(model[r.Thigh[f]].P, model[r.Knee[f]].P)
+                         + Vector3.Distance(model[r.Knee[f]].P, model[r.Foot[f]].P);
+                    stand += model[r.Foot[f]].P.Y;
+                }
+                r.LegLength = leg * 0.5f;
+                r.StandAnkle = stand * 0.5f;
+                r.StandToe = (model[r.Toe[0]].P.Y + model[r.Toe[1]].P.Y) * 0.5f;
+
+                var fw = Vector3.Zero;
+                for (var f = 0; f < 2; f++) fw += model[r.Toe[f]].P - model[r.Foot[f]].P;
+                fw.Y = 0f;
+                var fwOk = fw.Length() > 1e-4f && float.IsFinite(fw.X + fw.Z);
+                if (fwOk) r.Forward = Vector3.Normalize(fw);
+
+                if (!fwOk || !(r.LegLength > 0.05f) || !float.IsFinite(r.StandAnkle) || r.StandAnkle > 0.5f * r.LegLength) r = null;
+            }
+            catch { r = null; }
+            maps[key] = (n, r);
+            return r;
+        }
+    }
+
+    private static bool IsAncestor(short* parents, int n, int a, int b)
+    {
+        for (int i = b, guard = 0; i >= 0 && i < n && guard < 64; i = parents[i], guard++)
+            if (i == a) return true;
+        return false;
+    }
+
+    private bool TryPose(GameObject* o, out RenderSkeleton* skel, out hkaPose* pose, out BoneMap? map, out CharacterBase* cb)
+    {
+        skel = null; pose = null; map = null; cb = null;
+        var d = o->DrawObject;
+        if (d == null || d->Object.GetObjectType() != SceneObjectType.CharacterBase) return false;
+        cb = (CharacterBase*)d;
+        if (cb->GetModelType() != CharacterBase.ModelType.Human) return false;
+        skel = cb->Skeleton;
+        if (skel == null || skel->PartialSkeletonCount < 1 || skel->PartialSkeletons == null) return false;
+        pose = skel->PartialSkeletons[0].GetHavokPose(0);
+        if (pose == null || pose->Skeleton == null) return false;
+        map = MapOf(pose->Skeleton);
+        if (map == null) return false;
+        if (pose->ModelPose.Data == null || pose->ModelPose.Length < map.Count || pose->LocalPose.Length < map.Count) return false;
+        return true;
+    }
+
+    private static Vector3 V(in FFXIVClientStructs.Havok.Common.Base.Math.Vector.hkVector4f v) => new(v.X, v.Y, v.Z);
+    private static Vector3 N(in FFXIVClientStructs.FFXIV.Common.Math.Vector3 v) => new(v.X, v.Y, v.Z);
+    private static Quaternion N(in FFXIVClientStructs.FFXIV.Common.Math.Quaternion q) => new(q.X, q.Y, q.Z, q.W);
+    private static Quaternion Q(in FFXIVClientStructs.Havok.Common.Base.Math.Quaternion.hkQuaternionf q) => new(q.X, q.Y, q.Z, q.W);
+
+    private static void SetRot(hkQsTransformf* t, Quaternion q)
+    {
+        q = Quaternion.Normalize(q);
+        t->Rotation.X = q.X; t->Rotation.Y = q.Y; t->Rotation.Z = q.Z; t->Rotation.W = q.W;
+    }
+
+    private static Vector3 ToWorld(RenderSkeleton* s, Vector3 p)
+        => N(s->Transform.Position) + Vector3.Transform(p * N(s->Transform.Scale), N(s->Transform.Rotation));
+
+    private static bool Standing(hkaPose* pose, BoneMap map)
+    {
+        var d = pose->ModelPose.Data;
+        if (!(map.LegLength > 1e-3f)) return false;
+        for (var f = 0; f < 2; f++)
+        {
+            var hip = d[map.Thigh[f]].Translation.Y;
+            var ankle = d[map.Foot[f]].Translation.Y;
+            if (!float.IsFinite(hip + ankle)) return false;
+            if (hip - ankle < StandingHip * map.LegLength || MathF.Abs(ankle - map.StandAnkle) > StandingAnkle * map.LegLength) return false;
+        }
+        return true;
+    }
+
+    private static float SideOf(Vector3 normal, Vector3 heelToToe)
+    {
+        heelToToe.Y = 0f;
+        var l = heelToToe.Length();
+        return l > 1e-4f ? LegIk.SideRise(normal, LegIk.Right(heelToToe / l)) : 0f;
+    }
+
+    /// <summary>从脚上方 0.9 m 往下打一条 1.6 m 的射线，取地面高度与法线。</summary>
+    private static float Ray(float x, float bodyY, float z, out Vector3 normal)
+    {
+        normal = Vector3.UnitY;
+        var o = new Vector3(x, bodyY + RayAbove, z);
+        if (BGCollisionModule.RaycastMaterialFilter(o, new Vector3(0f, -1f, 0f), out var hit, RayLength)
+            && float.IsFinite(hit.Point.Y))
+        {
+            Vector3 n = hit.Normal;
+            if (float.IsFinite(n.X + n.Y + n.Z) && n.Y > 0.5f) normal = Vector3.Normalize(n);
+            return hit.Point.Y;
+        }
+        return float.NaN;
+    }
+
+    // ── 每帧：收集角色与地面 ──────────────────────────────────────────────────
+
+    public void Frame(IGameInteropProvider interop, ISigScanner scanner, bool on, bool othersToo, float skirt,
+                      float dt, bool aloft, bool emotes, bool walk, StepSmoother? steps = null)
+    {
+        skirtFollow = float.IsFinite(skirt) ? Math.Clamp(skirt, 0f, 1f) : 0.7f;
+        emotesOn = emotes;
+        smoother = steps;
+        frame++;
+        frameThread = Environment.CurrentManagedThreadId;
+        if (!float.IsFinite(dt) || dt <= 0f) dt = 1f / 60f;
+        frameDt = MathF.Min(dt, 0.25f);
+        CallsPerFrame = callsThisFrame;
+        callsThisFrame = 0;
+
+        if (forceLeft > 0)
+        {
+            forceLeft--;
+            if (forceLeft == 0) FlushForceReport();
+        }
+
+        if (!on || Failed || !EnsureHook())
+        {
+            if (active || chars.Count > 0) Release();
+            active = false;
+            return;
+        }
+
+        FrameCalls++;
+
+        try
+        {
+            lock (gate)
+            {
+                others = othersToo;
+                playerAloft = aloft;
+                walking = walk;
+                LargestLift = largestLift; LargestDrop = largestDrop; Adjusting = adjusting;
+                largestLift = 0f; largestDrop = 0f; adjusting = 0;
+                WalkingNow = walkingNow;
+                walkingNow = 0;
+
+                var mgr = GameObjectManager.Instance();
+                if (mgr == null) { ReleaseLocked(); return; }
+                var objects = mgr->Objects.IndexSorted;
+                player = objects.Length > 0 ? objects[0].Value : null;
+                if (player == null) { ReleaseLocked(); return; }
+                RaysLastFrame = 0;
+                CheckKept(objects);
+
+                want.Clear();
+                want.Add((nint)player);
+
+                if (others)
+                {
+                    pick.Clear();
+                    var pp = N(player->Position);
+                    for (var i = 1; i < objects.Length; i++)
+                    {
+                        var o = objects[i].Value;
+                        if (o == null || !IsCharacterKind(o) || o->DrawObject == null || !o->DrawObject->IsVisible) continue;
+                        var d2 = Vector3.DistanceSquared(N(o->Position), pp);
+                        if (d2 < OthersRange * OthersRange && float.IsFinite(d2)) pick.Add(((nint)o, d2));
+                    }
+                    pick.Sort((a, b) => a.D2.CompareTo(b.D2));
+                    for (var i = 0; i < pick.Count && i < MaxOthers; i++) want.Add(pick[i].Key);
+                }
+
+                gone.Clear();
+                foreach (var (key, c) in chars)
+                {
+                    var o = c.Index < objects.Length ? objects[c.Index].Value : null;
+                    if (o == null || (nint)o != key || o->EntityId != c.EntityId || !want.Contains(key)) gone.Add(key);
+                }
+                foreach (var k in gone) chars.Remove(k);
+
+                foreach (var key in want)
+                {
+                    var o = (GameObject*)key;
+                    if (!chars.TryGetValue(key, out var c))
+                    {
+                        c = new Chara { EntityId = o->EntityId, Index = o->ObjectIndex };
+                        chars[key] = c;
+                    }
+                    Prepare(o, c);
+                }
+                Characters = chars.Count;
+                active = true;
+            }
+        }
+        catch (Exception ex) { Fail(ex); Release(); }
+    }
+
+    private static bool IsCharacterKind(GameObject* o)
+    {
+        var k = o->ObjectKind;
+        return k == GameObjectKind.Pc || k == GameObjectKind.BattleNpc || k == GameObjectKind.EventNpc
+            || k == GameObjectKind.Companion || k == GameObjectKind.Retainer;
+    }
+
+    private void Prepare(GameObject* o, Chara c)
+    {
+        var pos = N(o->Position);
+        if (!float.IsFinite(pos.X + pos.Y + pos.Z)) { c.Eligible = false; c.HaveRays = false; return; }
+
+        if (c.HavePos)
+        {
+            var dx = pos.X - c.LastPos.X;
+            var dz = pos.Z - c.LastPos.Z;
+            var dist = MathF.Sqrt(dx * dx + dz * dz);
+            if (dist > 4f || MathF.Abs(pos.Y - c.LastPos.Y) > 1.5f)
+            {
+                c.Plan.Reset();
+                c.Speed = 0f; c.Vel = default; c.Grad = default; c.HavePrevAt = false;
+            }
+            else
+            {
+                var k = 1f - MathF.Exp(-frameDt / 0.1f);
+                c.Speed += (dist / frameDt - c.Speed) * k;
+                c.Vel += (new Vector2(dx, dz) / frameDt - c.Vel) * k;
+                if (dist > 0.005f)
+                {
+                    var g = new Vector2(dx, dz) / dist * Math.Clamp((pos.Y - c.LastPos.Y) / dist, -1.5f, 1.5f);
+                    c.Grad += (g - c.Grad) * (1f - MathF.Exp(-frameDt / 0.25f));
+                }
+                if (!float.IsFinite(c.Speed + c.Vel.X + c.Vel.Y + c.Grad.X + c.Grad.Y))
+                {
+                    c.Speed = 0f; c.Vel = default; c.Grad = default;
+                }
+            }
+        }
+        c.LastPos = pos;
+        c.HavePos = true;
+        c.SpeedWeight = 1f - LegIk.SmoothStep(StandSpeed, WalkSpeed, c.Speed);
+        c.Moving = walking ? LegIk.SmoothStep(StandSpeed, WalkSpeed, c.Speed) : 0f;
+
+        c.Steps = smoother?.Ensure(o);
+
+        var ch = (CsCharacter*)o;
+        var m = ch->Mode;
+        var emote = emotesOn && (m == CharacterModes.EmoteLoop || m == CharacterModes.InPositionLoop || m == CharacterModes.Performance);
+        var eligible = (m == CharacterModes.Normal || m == CharacterModes.Carrying || m == CharacterModes.AnimLock || emote)
+                       && !ch->IsJumping() && !(o == player && playerAloft);
+
+        c.HaveRays = false;
+        if (!TryPose(o, out var skel, out var pose, out var map, out _)) { c.Eligible = false; return; }
+        PoseOk++;
+
+        var t = skel->Transform;
+        var up = Vector3.Transform(Vector3.UnitY, N(t.Rotation));
+        if (!(up.Y > 0.995f) || !(t.Scale.Y > 0.05f && t.Scale.Y < 20f)) eligible = false;
+        if (eligible && emote && !Standing(pose, map!)) eligible = false;
+        if (!eligible && c.Plan.W <= 0f) { c.Eligible = false; return; }
+
+        var model = pose->ModelPose.Data;
+        Span<Vector3> at = stackalloc Vector3[5];
+        at[0] = pos;
+        for (var f = 0; f < 2; f++)
+        {
+            at[1 + f * 2] = ToWorld(skel, V(model[map!.Foot[f]].Translation));
+            at[2 + f * 2] = ToWorld(skel, V(model[map.Toe[f]].Translation));
+        }
+
+        // 迈步中脚趾的世界位置会滞后，加一点水平预测，让射线跟得上落脚点
+        for (var i = 1; i < 5; i++)
+        {
+            var cur = at[i];
+            if (c.HavePrevAt && float.IsFinite(c.PrevAt[i].X + c.PrevAt[i].Z))
+            {
+                var d = cur - c.PrevAt[i];
+                d.Y = 0f;
+                if (d.Length() < 0.3f) at[i] = cur + d;
+            }
+            c.PrevAt[i] = cur;
+        }
+        c.HavePrevAt = true;
+
+        for (var i = 0; i < 5; i++)
+        {
+            var p = at[i];
+            if (!float.IsFinite(p.X + p.Z)) { c.Eligible = false; return; }
+            var r = c.RayAt[i];
+            var dh = MathF.Abs(p.X - r.X) + MathF.Abs(p.Z - r.Z);
+            var dy = MathF.Abs(pos.Y - r.Y);
+            if (!c.RayDone[i] || dh > 0.015f || dy > 0.01f || ++c.RayAge[i] > 30)
+            {
+                var raw = Ray(p.X, pos.Y, p.Z, out var nrm);
+                // ── 去离群 ────────────────────────────────────────────────────
+                // 人几乎没挪、身体高度也没变，读数却跳了 25 cm 以上：多半是射线擦到了台阶立面、
+                // 树根、箱子边缘。直接吃下去会让脚掌在一两帧里突然翘一下 —— 这是"手感毛刺"的
+                // 主要来源。先沿用上一帧，等真的走到新地方再接受。连续 8 次都这样就认账。
+                if (RayFilter && c.RayDone[i] && dh < 0.05f && dy < 0.01f && c.RayRejects[i] < 8
+                    && float.IsFinite(raw) && float.IsFinite(c.Ground[i]) && MathF.Abs(raw - c.Ground[i]) > 0.25f)
+                {
+                    c.RayRejects[i]++;
+                    Outliers++;
+                    continue;               // 连 RayAt 都不更新，下一帧原样再试
+                }
+                if (c.RayRejects[i] > 0 && MathF.Abs(raw - c.Ground[i]) <= 0.25f) c.RayRejects[i] = 0;
+                c.Ground[i] = raw;
+                c.Normal[i] = nrm;
+                c.RayAt[i] = new Vector3(p.X, pos.Y, p.Z);
+                c.RayAge[i] = 0;
+                c.RayDone[i] = true;
+                RaysLastFrame++;
+            }
+        }
+
+        // ── 根地面之下的第二意见（原版用屏幕深度，我们没有） ────────────────────
+        // 下台阶时，根位置的射线常常还打在上面那一级，于是"根地面"比实际落脚点高，
+        // 落脚规划就认为"脚比地面低"，不给出下压 —— 身体不跟着沉，看着就是"没生效"。
+        // 原版靠 ReShade 送来的屏幕深度解决。这里用一只更朴素的办法：拿两只脚各自
+        // 打到的地面里最低的那个当"根底下真正的地面"。站在平地上它们相等 → 完全不影响。
+        var lowest = float.PositiveInfinity;
+        for (var i = 1; i < 5; i++) if (float.IsFinite(c.Ground[i])) lowest = MathF.Min(lowest, c.Ground[i]);
+        c.GroundSeen = float.IsFinite(lowest) ? lowest : float.NaN;
+        c.SpanL = Horizontal(at[2] - at[1]);
+        c.SpanR = Horizontal(at[4] - at[3]);
+        if (!float.IsFinite(c.Ground[0]) || MathF.Abs(c.Ground[0] - pos.Y) > 0.25f) eligible = false;
+        c.HaveRays = float.IsFinite(c.Ground[0]);
+        c.Eligible = eligible;
+        if (eligible) EligibleSeen++;
+    }
+
+    private static float Horizontal(Vector3 d) => MathF.Sqrt(d.X * d.X + d.Z * d.Z);
+
+    /// <summary>确认上一帧写进去的旋转还在（没被动画系统丢掉）—— 用来证明姿势写回真的生效了。</summary>
+    private void CheckKept(Span<FFXIVClientStructs.Interop.Pointer<GameObject>> objects)
+    {
+        foreach (var (key, c) in chars)
+        {
+            if (!c.Wrote || c.WroteFrame != frame - 1) continue;
+            c.Wrote = false;
+            var o = c.Index < objects.Length ? objects[c.Index].Value : null;
+            if (o == null || (nint)o != key || o->EntityId != c.EntityId) continue;
+            if (!TryPose(o, out _, out var pose, out var map, out _) || (nint)pose != c.WrotePose || c.WroteBone >= map!.Count) continue;
+            var q = Q(pose->ModelPose.Data[c.WroteBone].Rotation);
+            if (MathF.Abs(Quaternion.Dot(q, c.WroteRot)) > 0.99999f) KeptOk++;
+            KeptOf++;
+        }
+    }
+
+    // ── 钩子内：解算并写回 ────────────────────────────────────────────────────
+
+    private void Detour(nint a1, nint a2)
+    {
+        var h = hook;
+        if (h == null) return;
+        h.Original(a1, a2);            // 先让游戏自己采样动画，再往上叠我们的修正
+        Interlocked.Increment(ref hookCalls);
+        callsThisFrame++;
+
+        // 强制测试**不经过 active**：它就是为了验证"写回这一环到底通不通"，
+        // 不能反过来依赖那个可能已经坏掉的状态机。
+        if (forceLeft > 0)
+        {
+            try
+            {
+                var fo = forceTargetAddr != 0 ? (GameObject*)forceTargetAddr : null;
+                forceNote = fo == null ? "测试目标指针为空" : ForceBend(fo);
+            }
+            catch (Exception ex) { forceNote = "写回时抛异常：" + ex.GetType().Name + " " + ex.Message; }
+            return;
+        }
+
+        if (!active) return;
+        if (Environment.CurrentManagedThreadId != frameThread) OffThread = true;
+        try
+        {
+            lock (gate) { if (active) SolveAll(); }
+        }
+        catch (Exception ex) { Fail(ex); }
+    }
+
+    private void SolveAll()
+    {
+        var mgr = GameObjectManager.Instance();
+        if (mgr == null) return;
+        var objects = mgr->Objects.IndexSorted;
+        var dt = solvedFrame == frame ? 0f : frameDt;
+        solvedFrame = frame;
+
+        if (forceLeft > 0 && player != null)
+        {
+            forceNote = ForceBend(player);
+            return;
+        }
+
+        foreach (var (key, c) in chars)
+        {
+            var o = c.Index < objects.Length ? objects[c.Index].Value : null;
+            if (o == null || (nint)o != key || o->EntityId != c.EntityId) continue;
+            if (!c.Eligible && c.Plan.W <= 0f && c.Plan.Drop == 0f)
+            {
+                if (c.Steps != null) c.Steps.IkDrop = 0f;
+                continue;
+            }
+            SolveCalls++;
+            Solve(o, c, dt);
+        }
+    }
+
+    /// <summary>
+    /// 强制把左腿抬起 12 cm 并保持约 3 秒。
+    ///
+    /// 存在的理由：正常 IK 只在"脚下地面和角色根部地面不一样高"时才动手，
+    /// 站在平地上它**本来就应该一动不动**。所以"看起来没生效"可能不是 bug。
+    /// 这个测试绕开所有判定（包括 active），自己确保钩子在位，直接走同一条写回路径。
+    /// 3 秒后会自己把结果打到聊天框，不需要另外查。
+    /// </summary>
+    public string ForceTestAt(nint address)
+    {
+        if (address == 0) return "没有角色（先登入）";
+        forceTargetAddr = address;
+        forceLeft = 180;
+        forceNote = null;
+        forceBaseA = null;
+        forceReportPending = true;
+
+        if (!EnsureHook())
+            return $"钩子没装上：{Status}。强制测试没法进行。";
+
+        return $"钩子在位（RVA 0x{Rva(hookedAt):X}），已开始强制抬腿 3 秒。到时间会把结果打在聊天框。";
+    }
+
+    private static long Rva(nint at)
+    {
+        if (at == 0) return 0;
+        try
+        {
+            using var p = System.Diagnostics.Process.GetCurrentProcess();
+            var m = p.MainModule;
+            return m != null ? at - (nint)m.BaseAddress : at;
+        }
+        catch { return at; }
+    }
+
+    private void FlushForceReport()
+    {
+        if (!forceReportPending) return;
+        forceReportPending = false;
+        var msg = forceNote != null
+            ? "强制测试：" + forceNote
+            : "强制测试失败：钩子在 3 秒内一次都没被调用"
+              + (hook == null ? $"（钩子未建立：{Status}）" : "（钩子建立在这条函数上，但游戏从没走过它 —— 特征码指错了函数）");
+        try
+        {
+            Plugin.Print("[测试] " + msg);
+            Plugin.Print("[漏斗] " + Funnel());
+        }
+        catch { }
+    }
+
+    /// <summary>上一帧强制测试的结果（ForceTest 之后读）。</summary>
+    public string ForceReport => forceNote ?? "";
+
+    private string ForceBend(GameObject* o)
+    {
+        if (!TryPose(o, out _, out var pose, out var map, out _))
+            return "取不到骨架/骨映射（模型类型不是 Human，或找不到 j_asi_a/b/d/e 四根腿骨）";
+        var model = pose->GetSyncedPoseModelSpace();
+        if (model == null || model->Data == null || model->Length < map!.Count) return "取不到模型空间姿势";
+
+        var H = V(model->Data[map.Thigh[0]].Translation);
+        var K = V(model->Data[map.Knee[0]].Translation);
+        var A = V(model->Data[map.Foot[0]].Translation);
+
+        // 目标用**绝对位置**，每帧朝同一个点收敛 —— 否则逐帧叠加会把腿一路抬到天上
+        forceBaseA ??= A;
+        var baseA = forceBaseA.Value;
+
+        // 两个方向都解一次（先不写回），挑"能到达"的那个。
+        // 顺带就把模型空间的 Y 朝向测出来了：抬起脚到底是 +Y 还是 -Y。
+        var up = baseA + new Vector3(0f, 0.12f, 0f);
+        var dn = baseA + new Vector3(0f, -0.12f, 0f);
+        var okUp = LegIk.Solve(H, K, A, up, map.Forward, out var q1u, out var q2u, out _, out var cu, false) && !cu;
+        var okDn = LegIk.Solve(H, K, A, dn, map.Forward, out var q1d, out var q2d, out _, out var cd, false) && !cd;
+
+        Quaternion q1, q2;
+        Vector3 target;
+        string dir;
+        if (okUp) { q1 = q1u; q2 = q2u; target = up; dir = "+Y"; }
+        else if (okDn) { q1 = q1d; q2 = q2d; target = dn; dir = "-Y"; }
+        else
+        {
+            return $"两个方向都超出可达范围（+Y 被钳 {cu}，-Y 被钳 {cd}）｜"
+                   + $"腿长 {map.LegLength:0.###}｜髋膝踝距离 {Vector3.Distance(H, K):0.###}/{Vector3.Distance(K, A):0.###}/"
+                   + $"{Vector3.Distance(H, A):0.###} —— 当前姿势本身就不像站立";
+        }
+
+        var th = pose->AccessBoneModelSpace(map.Thigh[0], hkaPose.PropagateOrNot.Propagate);
+        if (th == null) return "AccessBoneModelSpace(大腿) 返回空";
+        var beforeThigh = Q(th->Rotation);
+        SetRot(th, q1 * beforeThigh);
+
+        var kn = pose->AccessBoneModelSpace(map.Knee[0], hkaPose.PropagateOrNot.Propagate);
+        if (kn != null) SetRot(kn, q2 * Q(kn->Rotation));
+
+        pose->GetSyncedPoseLocalSpace();
+        var after = pose->GetSyncedPoseModelSpace();
+        var got = after != null && after->Data != null ? Q(after->Data[map.Thigh[0]].Rotation) : beforeThigh;
+        var endA = after != null && after->Data != null ? V(after->Data[map.Foot[0]].Translation) : A;
+
+        var moved = QuatDeg(beforeThigh, got);
+        var travelled = (endA - baseA).Length();
+        return $"大腿转 {moved:0.0}°，踝相对基准移动 {travelled * 1000f:0} mm，方向 {dir}，"
+               + $"目标点残差 {(endA - target).Length() * 1000f:0} mm｜腿长 {map.LegLength:0.###}"
+               + $"（髋→膝 {Vector3.Distance(H, K):0.###} / 膝→踝 {Vector3.Distance(K, A):0.###}）"
+               + $"｜骨号 髋#{map.Thigh[0]} 膝#{map.Knee[0]} 踝#{map.Foot[0]} 趾#{map.Toe[0]}";
+    }
+
+    private static float QuatDeg(Quaternion a, Quaternion b)
+    {
+        var d = MathF.Abs(Quaternion.Dot(a, b));
+        return 2f * MathF.Acos(Math.Clamp(d, 0f, 1f)) * 180f / MathF.PI;
+    }
+
+    /// <summary>漏斗的短版，给屏幕状态牌用。</summary>
+    public string FunnelShort
+        => "帧" + FrameCalls + "/骨架" + PoseOk + "/可接管" + EligibleSeen + "/解算" + SolveCalls
+           + "/权重" + PlanActive + "/修正" + ShiftSignificant + "/写入" + WroteBones;
+
+    /// <summary>七道闸门的漏斗，一条就能看出卡在哪。</summary>
+    public string Funnel()
+        => $"①帧 {FrameCalls} → ②骨架 {PoseOk} → ③可接管 {EligibleSeen} → ④解算 {SolveCalls} → " +
+           $"⑤权重>0 {PlanActive} → ⑥修正量够大 {ShiftSignificant} → ⑦写骨头 {WroteBones}" +
+           (forceLeft > 0 ? $"｜强制测试中：{forceNote ?? "…"}" : "") +
+           (Hooked && FrameCalls == 0
+               ? "｜⚠ 钩子一次都没被调用：这条函数没在调用链上，试 /lwlite ik addr 0xD486A（0.7.x 用过、实测会走到）"
+               : "");
+
+    /// <summary>
+    /// 上一帧的活数值。这是判断「IK 到底该不该动」的唯一依据：
+    /// 根地面 == 双脚地面时，<c>raise</c> 恒等于 0，修正量就恒等于 0 —— 那不是失效，是本来的设计。
+    /// </summary>
+    public string Live()
+    {
+        static string M(float v, float scale) => float.IsFinite(v) ? (v * scale).ToString("0") : "无";
+        return "地面 根" + M(LastGRoot, 1000f) + " 左" + M(LastGHeelL, 1000f) + " 右" + M(LastGHeelR, 1000f) + " mm"
+               + "｜踝高比 " + (float.IsFinite(LastUpL) ? LastUpL.ToString("0.000") : "无")
+               + "｜权重 " + LastW.ToString("0.00")
+               + "｜修正 左" + M(LastShiftL, 1000f) + " 右" + M(LastShiftR, 1000f) + " mm"
+               + "｜下压 " + M(LastDrop, 1000f) + " mm"
+               + (DebugLift != 0f ? "｜【模拟】左脚地面 +" + M(DebugLift, 1000f) + " mm" : "");
+    }
+
+
+    private void Solve(GameObject* o, Chara c, float dt)
+    {
+        if (!TryPose(o, out var skel, out var pose, out var map, out _))
+        {
+            c.Plan.Reset();
+            if (c.Steps != null) c.Steps.IkDrop = 0f;
+            return;
+        }
+        var t = skel->Transform;
+        var sy = t.Scale.Y;
+        if (!(sy > 0.05f && sy < 20f)) return;
+
+        // 关键：用 Havok 自己的"已同步的模型空间姿势"作为解算起点
+        var model = pose->GetSyncedPoseModelSpace();
+        if (model == null || model->Data == null || model->Length < map!.Count) return;
+        var mp = model->Data;
+
+        Span<Vector3> H = stackalloc Vector3[2], K = stackalloc Vector3[2], A = stackalloc Vector3[2], Tt = stackalloc Vector3[2];
+        Span<Quaternion> footRot = stackalloc Quaternion[2];
+        for (var f = 0; f < 2; f++)
+        {
+            H[f] = V(mp[map.Thigh[f]].Translation);
+            K[f] = V(mp[map.Knee[f]].Translation);
+            A[f] = V(mp[map.Foot[f]].Translation);
+            Tt[f] = V(mp[map.Toe[f]].Translation);
+            footRot[f] = Q(mp[map.Foot[f]].Rotation);
+            if (!float.IsFinite(H[f].X + H[f].Y + H[f].Z + K[f].X + K[f].Y + K[f].Z
+                             + A[f].X + A[f].Y + A[f].Z + Tt[f].X + Tt[f].Y + Tt[f].Z)) return;
+        }
+
+        var legW = map.LegLength * sy;
+        Span<FootPlan.Foot> feetIn = stackalloc FootPlan.Foot[2];
+        var mv = c.Moving;
+
+        for (var f = 0; f < 2; f++)
+        {
+            var aw = ToWorld(skel, A[f]);
+            var tw = ToWorld(skel, Tt[f]);
+
+            var prevOk = dt > 0f && c.FootWFrame == frame - 1 && float.IsFinite(c.FootW[f].X);
+            if (dt > 0f)
+            {
+                c.FootSpeed[f] = prevOk ? Horizontal(aw - c.FootW[f]) / dt : float.NaN;
+                if (f == 1) c.FootWFrame = frame;
+                c.FootW[f] = aw;
+            }
+
+            var gh = c.Ground[1 + f * 2];
+            var gt = c.Ground[2 + f * 2];
+            // 诊断：只抬高"左脚底下的地面"这个输入值，后面所有逻辑一行不改
+            if (f == 0 && DebugLift != 0f && float.IsFinite(gh)) gh += DebugLift;
+            var hw = ToWorld(skel, H[f]);
+
+            feetIn[f] = new FootPlan.Foot
+            {
+                Valid = c.HaveRays && float.IsFinite(gh),
+                GHeel = gh,
+                GToe = gt,
+                Span = Horizontal(tw - aw),
+                Up = (A[f].Y - map.StandAnkle) / map.LegLength,
+                Speed = c.FootSpeed[f],
+                HipDy = hw.Y - aw.Y,
+                HipDh = Horizontal(aw - hw),
+                LegLen = (Vector3.Distance(H[f], K[f]) + Vector3.Distance(K[f], A[f])) * sy,
+                Side = RollStrength > 0f ? SideOf(c.Normal[1 + f * 2], tw - aw) : 0f,
+            };
+        }
+
+        var inp = new FootPlan.Input
+        {
+            Eligible = c.Eligible && c.HaveRays,
+            SpeedWeight = c.SpeedWeight,
+            Moving = mv,
+            GRoot = c.Ground[0],
+            GRootSeen = RootSeen ? c.GroundSeen : float.NaN,
+            Roll = RollStrength,
+            X = c.Steps?.X ?? 0f,
+            Applied = c.Steps?.Applied ?? 0f,
+            MaxLift = 0.65f * legW,
+            MaxDrop = 0.4f * legW,
+            Dt = dt,
+            L = feetIn[0],
+            R = feetIn[1],
+        };
+        c.Plan.Response = Response;
+        c.Plan.Update(inp, out var plan);
+        if (c.Steps != null) c.Steps.IkDrop = c.Plan.Drop;
+        LastGRoot = c.Ground[0];
+        LastGHeelL = feetIn[0].GHeel;
+        LastGHeelR = feetIn[1].GHeel;
+        LastUpL = feetIn[0].Up;
+        LastShiftL = plan.ShiftL;
+        LastShiftR = plan.ShiftR;
+        LastDrop = c.Plan.Drop;
+        LastW = c.Plan.W;
+        if (c.Plan.W > 0f) PlanActive++;
+        if (mv > 0.5f && c.Plan.W > 0.5f) walkingNow++;
+        if (-c.Plan.Drop > largestDrop) largestDrop = -c.Plan.Drop;
+
+        var any = false;
+        for (var f = 0; f < 2; f++)
+        {
+            var shift = f == 0 ? plan.ShiftL : plan.ShiftR;
+            var pitch = f == 0 ? plan.PitchL : plan.PitchR;
+            var side = f == 0 ? plan.SideL : plan.SideR;
+            if (MathF.Abs(shift) < 0.002f && MathF.Abs(pitch) < 0.002f && MathF.Abs(side) < 0.003f) continue;
+            ShiftSignificant++;
+            if (DebugBoost > 1f)
+            {
+                shift *= DebugBoost;
+                pitch *= DebugBoost;
+                side *= DebugBoost;
+            }
+
+            var fwd = Tt[f] - A[f];
+            fwd.Y = 0f;
+            var target = A[f] + new Vector3(0f, shift / sy, 0f);
+            if (!LegIk.Solve(H[f], K[f], A[f], target, map.Forward, out var q1, out var q2, out _, out _, SoftKnee)) continue;
+
+            // 写回：走 Havok 的传播接口，thigh → knee → foot 依次"叠加"增量旋转。
+            // 不能直接赋值 —— 那样会丢掉动画原本的相对旋转，腿会僵成一根棍。
+            var th = pose->AccessBoneModelSpace(map.Thigh[f], hkaPose.PropagateOrNot.Propagate);
+            if (th == null) continue;
+            SetRot(th, q1 * Q(th->Rotation));
+
+            var kn = pose->AccessBoneModelSpace(map.Knee[f], hkaPose.PropagateOrNot.Propagate);
+            if (kn != null) SetRot(kn, q2 * Q(kn->Rotation));
+
+            var ft = pose->AccessBoneModelSpace(map.Foot[f], hkaPose.PropagateOrNot.Propagate);
+            if (ft != null) SetRot(ft, LegIk.Tilt(fwd, pitch, side) * footRot[f]);
+
+            // 裙子跟着大腿转一点，免得腿动了布不动
+            if (skirtFollow > 0f && MathF.Abs(q1.W) < 0.9997f)
+            {
+                FollowSkirt(pose, map.SkirtF[f], q1, skirtFollow);
+                FollowSkirt(pose, map.SkirtS[f], q1, skirtFollow * 0.5f);
+            }
+
+            any = true;
+            if (MathF.Abs(shift) > largestLift) largestLift = MathF.Abs(shift);
+        }
+        if (!any) return;
+        WroteBones++;
+
+        // 模型空间改完，必须让 Havok 回算局部空间，否则下一帧重新推导就把我们的改动抹掉
+        pose->GetSyncedPoseLocalSpace();
+        var after = pose->GetSyncedPoseModelSpace();
+        adjusting++;
+        Solved++;
+        if (after != null && after->Data != null)
+        {
+            c.Wrote = true;
+            c.WrotePose = (nint)pose;
+            c.WroteBone = map.Thigh[MathF.Abs(plan.ShiftL) >= MathF.Abs(plan.ShiftR) ? 0 : 1];
+            c.WroteRot = Q(after->Data[c.WroteBone].Rotation);
+            c.WroteFrame = frame;
+        }
+    }
+
+    private static void FollowSkirt(hkaPose* pose, int bone, Quaternion thigh, float share)
+    {
+        if (bone < 0 || share <= 0f) return;
+        var t = pose->AccessBoneModelSpace(bone, hkaPose.PropagateOrNot.Propagate);
+        if (t == null) return;
+        SetRot(t, Quaternion.Slerp(Quaternion.Identity, thigh, share) * Q(t->Rotation));
+    }
+
+    // ── 收尾与诊断 ────────────────────────────────────────────────────────────
+
+    private void ReleaseLocked()
+    {
+        foreach (var (_, c) in chars) if (c.Steps != null) c.Steps.IkDrop = 0f;
+        chars.Clear();
+        Characters = 0;
+        active = false;
+    }
+
+    public void Release()
+    {
+        try { lock (gate) ReleaseLocked(); }
+        catch (Exception ex) { Plugin.Log.Error(ex, "[LWLite] 足部IK: 释放失败"); }
+    }
+
+    public void Dispose()
+    {
+        active = false;
+        Release();
+        try { hook?.Disable(); } catch (Exception ex) { Plugin.Log.Error(ex, "[LWLite] 足部IK: 关闭钩子失败"); }
+        try { hook?.Dispose(); } catch { }
+        hook = null;
+    }
+
+    public long GetHookCalls() => Interlocked.Read(ref hookCalls);
+
+    /// <summary>诊断用：列出找到的腿骨与量出来的腿长（报告里用）。</summary>
+    public string BoneDump(GameObject* o)
+    {
+        if (o == null) return "没有角色";
+        if (!TryPose(o, out _, out var pose, out var map, out _)) return "拿不到人形骨架或腿骨";
+        var m = map!;
+        var d = pose->ModelPose.Data;
+        var sb = new System.Text.StringBuilder();
+        sb.Append($"腿长={m.LegLength:0.###} 站立踝高={m.StandAnkle:0.###} 站趾高={m.StandToe:0.###} " +
+                  $"朝向=({m.Forward.X:0.##},{m.Forward.Y:0.##},{m.Forward.Z:0.##})");
+        for (var f = 0; f < 2; f++)
+        {
+            var side = f == 0 ? "左" : "右";
+            sb.Append($"\n  {side}: 髋#{m.Thigh[f]}={Fmt(V(d[m.Thigh[f]].Translation))} " +
+                      $"膝#{m.Knee[f]}={Fmt(V(d[m.Knee[f]].Translation))} " +
+                      $"踝#{m.Foot[f]}={Fmt(V(d[m.Foot[f]].Translation))} " +
+                      $"趾#{m.Toe[f]}={Fmt(V(d[m.Toe[f]].Translation))}");
+            sb.Append($"\n     大腿={Vector3.Distance(V(d[m.Thigh[f]].Translation), V(d[m.Knee[f]].Translation)):0.###}" +
+                      $" 小腿={Vector3.Distance(V(d[m.Knee[f]].Translation), V(d[m.Foot[f]].Translation)):0.###}");
+        }
+        return sb.ToString();
+    }
+
+    private static string Fmt(Vector3 v) => $"({v.X:0.###},{v.Y:0.###},{v.Z:0.###})";
+}
