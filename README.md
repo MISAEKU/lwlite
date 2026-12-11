@@ -34,6 +34,13 @@ https://cdn.jsdelivr.net/gh/MISAEKU/lwlite@main/repo.json
 
 然后到插件列表里搜 `Lightwarden Lite` 安装。
 
+不想加插件源也可以手动装：[Releases](https://github.com/MISAEKU/lwlite/releases) 里下 `LightwardenLite.zip`，
+解压到 `%APPDATA%\XIVLauncherCN\devPlugins\LightwardenLite\` 即可（和开发版同一位置）。
+
+> 插件源的机制：`repo.json` 里写 `AssemblyVersion` 与 `DownloadLink`，Dalamud 拿它比对本地版本。
+> 所以每次发版要做的是 —— 换 `dist/` 里的包、更新 `repo.json` 的两个字段、打个 `v<版本>` 标签推上去。
+> `DownloadLink` 用的是 jsDelivr 的**标签**地址（`@v0.8.15.0`），标签一变就是新地址，不会被缓存卡住。
+
 **前提**：需要自备 ReShade add-on（`Lightwarden.addon64`，原版自带）。本仓库**不分发**它，
 也不分发任何游戏本体文件 —— 没有它，云 / 盔甲反射 / 水面 / 软阴影这些都不会出现，
 只有太阳方向、阴影图尺寸、台阶、IK 仍然有效。
