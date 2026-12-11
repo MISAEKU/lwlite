@@ -34,12 +34,27 @@ https://cdn.jsdelivr.net/gh/MISAEKU/lwlite@main/repo.json
 
 然后到插件列表里搜 `Lightwarden Lite` 安装。
 
+> 装不上时，先把这一行从自定义插件仓库里**删掉**，重启游戏（Dalamud 会把第三方仓库的 json
+> 缓存在内存里，不重启会继续用旧的），再加回来。
+
 不想加插件源也可以手动装：[Releases](https://github.com/MISAEKU/lwlite/releases) 里下 `LightwardenLite.zip`，
 解压到 `%APPDATA%\XIVLauncherCN\devPlugins\LightwardenLite\` 即可（和开发版同一位置）。
 
-> 插件源的机制：`repo.json` 里写 `AssemblyVersion` 与 `DownloadLink`，Dalamud 拿它比对本地版本。
-> 所以每次发版要做的是 —— 换 `dist/` 里的包、更新 `repo.json` 的两个字段、打个 `v<版本>` 标签推上去。
-> `DownloadLink` 用的是 jsDelivr 的**标签**地址（`@v0.8.15.0`），标签一变就是新地址，不会被缓存卡住。
+> 插件源的机制：`repo.json` 里写 `AssemblyVersion` 与 `DownloadLinkInstall` / `DownloadLinkUpdate` /
+> `DownloadLinkTesting`，Dalamud 拿它比对本地版本、取下载地址。
+> **注意字段名**：Dalamud 认的是这三个 `DownloadLink*`，不认老式的单个 `DownloadLink`——
+> 写成后者插件能列出来，但点安装会直接失败。
+>
+> 每次发版要做的是 —— 换 `dist/` 里的包、更新 `repo.json` 里的 `AssemblyVersion` 与三个下载地址、
+> 打个 `v<版本>` 标签推上去。下载地址用 jsDelivr 的**标签**地址（`@v0.8.15.0`），标签一变就是新地址，
+> 不会被缓存卡住。
+>
+> 但 `repo.json` **本身**用的是 `@main` 分支地址，jsDelivr 对分支有缓存（约 12 小时）。
+> 所以推完 `repo.json` 之后要清一次缓存，否则镜像地址还会返回旧 json：
+>
+> ```
+> https://purge.jsdelivr.net/gh/MISAEKU/lwlite@main/repo.json
+> ```
 
 **前提**：需要自备 ReShade add-on（`Lightwarden.addon64`，原版自带）。本仓库**不分发**它，
 也不分发任何游戏本体文件 —— 没有它，云 / 盔甲反射 / 水面 / 软阴影这些都不会出现，
