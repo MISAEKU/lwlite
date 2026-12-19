@@ -118,7 +118,7 @@ internal sealed class FootPlan
     }
 
     /// <summary>一只脚相对根节点地面要抬多少、要俯仰多少。</summary>
-    public static void Ground(in Foot f, float gRoot, out float raise, out float pitch, bool lowGround = false)
+    public static void Ground(in Foot f, float gRoot, out float raise, out float pitch, bool lowGround = false, float lowDropMin = 0.35f)
     {
         raise = f.GHeel - gRoot;
         pitch = 0f;
@@ -127,12 +127,21 @@ internal sealed class FootPlan
         var slopeMax = f.Span * MathF.Tan(MaxPitch) + 0.02f;
         if (MathF.Abs(rise) <= slopeMax) pitch = Math.Clamp(MathF.Atan2(rise, f.Span), -MaxPitch, MaxPitch);
         else if (rise > 0f) raise = f.GToe - gRoot;
-        // 原版只处理了"脚趾踩上更高台阶"（rise > 0）：用趾的高点当落点。
-        // 反过来，脚趾悬在更低的台阶上方（rise < 0 且低于坡面判定范围）时什么都不做 → 脚掌保持水平。
-        // 低点模式：脚掌朝低点俯下去（最大 MaxPitch = 25°）—— 脚后跟仍支在原地，不用整只脚瞬移下去，
-        // 所以站在台阶边只是脚尖自然向下搭一点，不会把脚跟压进上层台阶里。真正踩到低处（脚跟射线也变低）
-        // 时 raise 自然为负，再由下面放宽后的下压判定把身体带下去。
-        else if (lowGround) pitch = -MaxPitch;
+        else if (lowGround)
+        {
+            var toeBelow = f.GToe - gRoot;
+            var heelNearPlane = f.GHeel - gRoot > -0.10f;
+            // 深低点接管：脚跟还在根平面附近（围栏/台阶边），脚趾却探到明显更低的平台。
+            // 这时把**整个脚**的落点交给脚趾的低点（与上行台阶"用趾高点"完全对称），
+            // 不再只做 25° 点脚尖 —— 否则脚跟射线一直命中围栏沿，脚永远只在原地小幅俯仰。
+            // 只对深落差（超过 lowDropMin，约 MaxDrop）启用，普通楼梯边沿仍保持脚跟支撑。
+            if (heelNearPlane && toeBelow < -lowDropMin)
+            {
+                raise = toeBelow;
+                pitch = 0f;
+            }
+            else pitch = -MaxPitch;
+        }
     }
 
     public void Update(in Input inp, out Output o)
@@ -160,7 +169,7 @@ internal sealed class FootPlan
             var ft = f == 0 ? inp.L : inp.R;
             ok[f] = ft.Valid && inp.Eligible && float.IsFinite(ft.GHeel) && float.IsFinite(inp.GRoot);
             raise[f] = 0f; pitch[f] = 0f;
-            if (ok[f]) Ground(ft, inp.GRoot, out raise[f], out pitch[f], LowGround);
+            if (ok[f]) Ground(ft, inp.GRoot, out raise[f], out pitch[f], LowGround, inp.MaxDrop);
             low[f] = ok[f] && LowGround && raise[f] < -0.05f;
             deep[f] = low[f] && raise[f] < -1.5f * inp.MaxDrop;
             // 站定时把脚掌放到"低处地面 + 站立踝高"的绝对位置：原版 shift 只是加在动画脚踝上的偏移，

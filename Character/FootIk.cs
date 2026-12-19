@@ -225,11 +225,20 @@ internal sealed unsafe class FootIk : IDisposable
     public float LastGRoot { get; private set; } = float.NaN;
     public float LastGHeelL { get; private set; } = float.NaN;
     public float LastGHeelR { get; private set; } = float.NaN;
+    public float LastGToeL { get; private set; } = float.NaN;
+    public float LastGToeR { get; private set; } = float.NaN;
     public float LastShiftL { get; private set; }
     public float LastShiftR { get; private set; }
     public float LastDrop { get; private set; }
     public float LastW { get; private set; }
     public float LastUpL { get; private set; } = float.NaN;
+    public float LastPosY { get; private set; } = float.NaN;
+    public string LastMode { get; private set; } = "无";
+    public bool LastJumping { get; private set; }
+    public bool LastEligible { get; private set; }
+    public bool LastHaveRays { get; private set; }
+    public string LastRayInfo { get; private set; } = "尚无玩家射线诊断";
+    public long LastPlayerFrame { get; private set; } = -1;
 
     private int forceLeft;
     private string? forceNote;
@@ -293,6 +302,9 @@ internal sealed unsafe class FootIk : IDisposable
         public float GroundSeen = float.NaN;
         public readonly Vector3[] Normal = { Vector3.UnitY, Vector3.UnitY, Vector3.UnitY, Vector3.UnitY, Vector3.UnitY };
         public readonly int[] RayAge = new int[5];
+        public readonly int[] RayTryAge = new int[5];
+        public readonly int[] RayMisses = new int[5];
+        public readonly bool[] RayHitLast = new bool[5];
         public readonly bool[] RayDone = new bool[5];
         public readonly int[] RayRejects = new int[5];
         public float SpanL, SpanR;
@@ -778,8 +790,9 @@ internal sealed unsafe class FootIk : IDisposable
         var ch = (CsCharacter*)o;
         var m = ch->Mode;
         var emote = emotesOn && (m == CharacterModes.EmoteLoop || m == CharacterModes.InPositionLoop || m == CharacterModes.Performance);
+        var jumping = ch->IsJumping();
         var eligible = (m == CharacterModes.Normal || m == CharacterModes.Carrying || m == CharacterModes.AnimLock || emote)
-                       && !ch->IsJumping() && !(o == player && playerAloft);
+                       && !jumping && !(o == player && playerAloft);
 
         c.HaveRays = false;
         if (!TryPose(o, out var skel, out var pose, out var map, out _)) { c.Eligible = false; return; }
@@ -821,16 +834,23 @@ internal sealed unsafe class FootIk : IDisposable
             var r = c.RayAt[i];
             var dh = MathF.Abs(p.X - r.X) + MathF.Abs(p.Z - r.Z);
             var dy = MathF.Abs(pos.Y - r.Y);
-            if (!c.RayDone[i] || dh > 0.015f || dy > 0.01f || ++c.RayAge[i] > 30)
+            // 缓存年龄与"上次真正发射射线"的年龄分开记：
+            // 旧实现 miss 时 continue，RayAge 也不再增长，于是缓存旧值看起来和刚命中一模一样。
+            c.RayTryAge[i]++;
+            if (c.RayDone[i]) c.RayAge[i]++;
+            if (!c.RayDone[i] || dh > 0.015f || dy > 0.01f || c.RayAge[i] > 30 || c.RayTryAge[i] > 30)
             {
+                c.RayTryAge[i] = 0;
                 // 根点（i=0）用原版长度（根平面语义不变）；脚（i≥1）用加长射线去够低处平台（悬空脚吸脚用）
                 var raw = Ray(p.X, pos.Y, p.Z, out var nrm, i == 0 ? RayLength : FootRayLength);
+                c.RayHitLast[i] = float.IsFinite(raw);
                 // 射线没打到地面（跳起的那一瞬间身体升过射线够得着的高度、腾空、或脚下是坑）：
                 // 这不是"地面高度 = NaN"，只是**这一帧没有读数**。以前把 NaN 直接写进 Ground，
                 // 一路传到 FootPlan 的 Math.Clamp(NaN) 再传进 LegIk.Solve 的 !(dl > 1e-6f) 兜底，
                 // 目标踝点被贴到离髋 minR 的位置 → 两条腿在起跳瞬间整个折叠吸附到髋上。
-                // 现在：沿用上一次有效读数，并且不记这次尝试（下一帧继续打，落地第一帧就能拿到新地面）。
-                if (!float.IsFinite(raw)) continue;
+                // 现在：沿用上一次有效读数，但记录 miss 次数与缓存年龄，诊断里必须能看出它已经不是新读数。
+                if (!float.IsFinite(raw)) { c.RayMisses[i]++; continue; }
+                c.RayMisses[i] = 0;
                 // ── 去离群 ────────────────────────────────────────────────────
                 // 人几乎没挪、身体高度也没变，读数却跳了 25 cm 以上：多半是射线擦到了台阶立面、
                 // 树根、箱子边缘。直接吃下去会让脚掌在一两帧里突然翘一下 —— 这是"手感毛刺"的
@@ -866,6 +886,34 @@ internal sealed unsafe class FootIk : IDisposable
         c.HaveRays = float.IsFinite(c.Ground[0]);
         c.Eligible = eligible;
         if (eligible) EligibleSeen++;
+
+        // 诊断固定盯本地玩家：others 开启时，字典最后一个 NPC 会把全局 Last* 覆盖掉，
+        // 用户看到的就不是自己。这里在 Prepare 更新，即使本帧没进 Solve 也能看到闸门状态。
+        if (o == player)
+        {
+            LastPlayerFrame = frame;
+            LastGRoot = c.Ground[0];
+            LastGHeelL = c.Ground[1];
+            LastGToeL = c.Ground[2];
+            LastGHeelR = c.Ground[3];
+            LastGToeR = c.Ground[4];
+            LastPosY = pos.Y;
+            LastMode = m.ToString();
+            LastJumping = jumping;
+            LastEligible = eligible;
+            LastHaveRays = c.HaveRays;
+            LastUpL = (model[map!.Foot[0]].Translation.Y - map.StandAnkle) / map.LegLength;
+            LastRayInfo = "根" + RayState(c, 0)
+                + "｜左跟" + RayState(c, 1) + " 左趾" + RayState(c, 2)
+                + "｜右跟" + RayState(c, 3) + " 右趾" + RayState(c, 4);
+        }
+    }
+
+    private static string RayState(Chara c, int i)
+    {
+        if (!c.RayDone[i]) return c.RayMisses[i] > 0 ? $"未命中×{c.RayMisses[i]}" : "无读数";
+        if (c.RayMisses[i] > 0) return $"未命中×{c.RayMisses[i]}/缓存{c.RayAge[i]}帧";
+        return c.RayHitLast[i] ? "命中" : $"缓存{c.RayAge[i]}帧";
     }
 
     private static float Horizontal(Vector3 d) => MathF.Sqrt(d.X * d.X + d.Z * d.Z);
@@ -1082,11 +1130,18 @@ internal sealed unsafe class FootIk : IDisposable
     public string Live()
     {
         static string M(float v, float scale) => float.IsFinite(v) ? (v * scale).ToString("0") : "无";
-        return "地面 根" + M(LastGRoot, 1000f) + " 左" + M(LastGHeelL, 1000f) + " 右" + M(LastGHeelR, 1000f) + " mm"
+        var rootDelta = float.IsFinite(LastGRoot) && float.IsFinite(LastPosY) ? M(LastGRoot - LastPosY, 1000f) : "无";
+        return "玩家地面 根" + M(LastGRoot, 1000f)
+               + "｜左跟" + M(LastGHeelL, 1000f) + " 左趾" + M(LastGToeL, 1000f)
+               + "｜右跟" + M(LastGHeelR, 1000f) + " 右趾" + M(LastGToeR, 1000f) + " mm"
+               + "｜根-pos.Y " + rootDelta + " mm"
+               + "\n状态 帧" + LastPlayerFrame + "｜Mode=" + LastMode
+               + "｜Jump=" + LastJumping + "｜Eligible=" + LastEligible + "｜HaveRays=" + LastHaveRays
                + "｜踝高比 " + (float.IsFinite(LastUpL) ? LastUpL.ToString("0.000") : "无")
                + "｜权重 " + LastW.ToString("0.00")
                + "｜修正 左" + M(LastShiftL, 1000f) + " 右" + M(LastShiftR, 1000f) + " mm"
                + "｜下压 " + M(LastDrop, 1000f) + " mm"
+               + "\n射线 " + LastRayInfo
                + (DebugLift != 0f ? "｜【模拟】左脚地面 +" + M(DebugLift, 1000f) + " mm" : "");
     }
 
@@ -1181,14 +1236,13 @@ internal sealed unsafe class FootIk : IDisposable
         c.Plan.LowReachTime = LowReachTime;
         c.Plan.Update(inp, out var plan);
         if (c.Steps != null) c.Steps.IkDrop = c.Plan.Drop;
-        LastGRoot = c.Ground[0];
-        LastGHeelL = feetIn[0].GHeel;
-        LastGHeelR = feetIn[1].GHeel;
-        LastUpL = feetIn[0].Up;
-        LastShiftL = plan.ShiftL;
-        LastShiftR = plan.ShiftR;
-        LastDrop = c.Plan.Drop;
-        LastW = c.Plan.W;
+        if (o == player)
+        {
+            LastShiftL = plan.ShiftL;
+            LastShiftR = plan.ShiftR;
+            LastDrop = c.Plan.Drop;
+            LastW = c.Plan.W;
+        }
         if (c.Plan.W > 0f) PlanActive++;
         if (mv > 0.5f && c.Plan.W > 0.5f) walkingNow++;
         if (-c.Plan.Drop > largestDrop) largestDrop = -c.Plan.Drop;
