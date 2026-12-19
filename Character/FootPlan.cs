@@ -232,6 +232,11 @@ internal sealed class FootPlan
                 shift = Math.Clamp(Level[f] - inp.GRoot - inp.Applied, -inp.MaxDrop * 1.5f, inp.MaxLift) * w;
                 p = PitchS[f] * w;
                 r = Math.Clamp(SideS[f] * Math.Clamp(inp.Roll, 0f, 1f) * w, -MathF.Tan(MaxRoll), MathF.Tan(MaxRoll));
+                // 只要有任何一个输入是 NaN（比如根地面这一帧没读到），Math.Clamp 会把 NaN 原样放出来。
+                // 修正量非有限就这一帧不动，绝不让 NaN 流到骨骼解算里。
+                if (!float.IsFinite(shift)) shift = 0f;
+                if (!float.IsFinite(p)) p = 0f;
+                if (!float.IsFinite(r)) r = 0f;
             }
             if (f == 0) { o.ShiftL = shift; o.PitchL = p; o.SideL = r; o.WeightL = w; }
             else { o.ShiftR = shift; o.PitchR = p; o.SideR = r; o.WeightR = w; }

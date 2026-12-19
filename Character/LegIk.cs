@@ -55,6 +55,10 @@ internal static class LegIk
         var dl = d.Length();
         var maxR = (l1 + l2) * 0.9995f;
         var minR = MathF.Abs(l1 - l2) + 0.002f * (l1 + l2);
+        // 目标点含 NaN/Inf 时 dl 也是 NaN。原来下一句 !(dl > 1e-6f) 对 NaN 为真，会掉进
+        // "目标跟髋重合"的兜底：踝被拉到离髋 minR（几毫米）处 → 整条腿折成一团吸附到身上。
+        // 目标无效就该拒绝解算，而不是拿一个假的近点凑合。
+        if (!float.IsFinite(dl)) return false;
         if (!(dl > 1e-6f)) { d = ahn; dl = 1f; T = H + ahn * minR; dl = minR; clamped = true; }
         else if (soft && dl > MathF.Max(SoftFrom * (l1 + l2), ahl) && MathF.Max(SoftFrom * (l1 + l2), ahl) < maxR - 1e-5f)
         {

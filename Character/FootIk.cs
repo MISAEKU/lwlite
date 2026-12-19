@@ -279,7 +279,7 @@ internal sealed unsafe class FootIk : IDisposable
         public Vector3 LastPos;
         public bool HavePos;
         public readonly Vector3[] RayAt = new Vector3[5];
-        public readonly float[] Ground = new float[5];
+        public readonly float[] Ground = { float.NaN, float.NaN, float.NaN, float.NaN, float.NaN };
 
         /// <summary>根底下"真正的地面"的第二意见（两只脚打到的地面里最低的那个）；原版这里是屏幕深度。</summary>
         public float GroundSeen = float.NaN;
@@ -816,6 +816,12 @@ internal sealed unsafe class FootIk : IDisposable
             if (!c.RayDone[i] || dh > 0.015f || dy > 0.01f || ++c.RayAge[i] > 30)
             {
                 var raw = Ray(p.X, pos.Y, p.Z, out var nrm);
+                // 射线没打到地面（跳起的那一瞬间身体升过射线够得着的高度、腾空、或脚下是坑）：
+                // 这不是"地面高度 = NaN"，只是**这一帧没有读数**。以前把 NaN 直接写进 Ground，
+                // 一路传到 FootPlan 的 Math.Clamp(NaN) 再传进 LegIk.Solve 的 !(dl > 1e-6f) 兜底，
+                // 目标踝点被贴到离髋 minR 的位置 → 两条腿在起跳瞬间整个折叠吸附到髋上。
+                // 现在：沿用上一次有效读数，并且不记这次尝试（下一帧继续打，落地第一帧就能拿到新地面）。
+                if (!float.IsFinite(raw)) continue;
                 // ── 去离群 ────────────────────────────────────────────────────
                 // 人几乎没挪、身体高度也没变，读数却跳了 25 cm 以上：多半是射线擦到了台阶立面、
                 // 树根、箱子边缘。直接吃下去会让脚掌在一两帧里突然翘一下 —— 这是"手感毛刺"的
@@ -1181,6 +1187,8 @@ internal sealed unsafe class FootIk : IDisposable
             var shift = f == 0 ? plan.ShiftL : plan.ShiftR;
             var pitch = f == 0 ? plan.PitchL : plan.PitchR;
             var side = f == 0 ? plan.SideL : plan.SideR;
+            // 非有限值一律不许进解算器：NaN 会把 LegIk 推向"目标贴髋"的兜底分支
+            if (!float.IsFinite(shift) || !float.IsFinite(pitch) || !float.IsFinite(side)) continue;
             if (MathF.Abs(shift) < 0.002f && MathF.Abs(pitch) < 0.002f && MathF.Abs(side) < 0.003f) continue;
             ShiftSignificant++;
             if (DebugBoost > 1f)
