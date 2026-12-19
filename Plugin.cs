@@ -108,7 +108,7 @@ public sealed class Plugin : IDalamudPlugin
 
         CommandManager.AddHandler(CommandName, new CommandInfo(OnCommand)
         {
-            HelpMessage = "Lightwarden Lite：/lwlite status | sun on/off | shadow on/off | steps | ik | ik sig | ik addr <rva> | ik test | ik lift <cm> | report | ui",
+            HelpMessage = "Lightwarden Lite：/lwlite status | sun on/off | shadow on/off | steps | ik | ik sig | ik addr <rva> | ik test | ik lift <cm> | ik low on/off | ik lowshare <0~1> | report | ui",
         });
 
         // 让 IK 能脱离每帧循环单独装钩子（强制测试要用）
@@ -365,6 +365,8 @@ public sealed class Plugin : IDalamudPlugin
             Feet.Response = Math.Clamp(Config.FootIkResponse, 0.25f, 4f);
             Feet.RayFilter = Config.FootIkRayFilter;
             Feet.RootSeen = Config.FootIkRootSeen;
+            Feet.LowGround = Config.FootIkLowGround;
+            Feet.LowWalkShare = Config.FootIkLowWalkShare;
             Feet.Frame(GameInterop, SigScanner,
                        Config.EnableFootIk && !busy && !ClientState.IsGPosing,
                        Config.FootIkOthers && !busy,
@@ -409,6 +411,21 @@ public sealed class Plugin : IDalamudPlugin
                     : $"模拟抬高：把左脚底下的地面抬高 {cm:0.#} cm —— 只改了这一条输入，后面全照常跑。看左脚有没有抬起来；/lwlite ik lift 0 关掉。");
             }
             else Print("用法：/lwlite ik lift <0~40，单位厘米>");
+            return;
+        }
+
+        // /lwlite ik lowshare <0~1>：低点判定（实验）里走路时身体下沉比例，现场调、写进配置
+        if (a.StartsWith("ik lowshare ", StringComparison.Ordinal))
+        {
+            var txt = raw[12..].Trim();
+            if (float.TryParse(txt, System.Globalization.NumberStyles.Float,
+                               System.Globalization.CultureInfo.InvariantCulture, out var sh))
+            {
+                Config.FootIkLowWalkShare = Math.Clamp(sh, 0f, 1f);
+                Save();
+                Print($"低点判定·走路下沉比例 = {Config.FootIkLowWalkShare:0.##}（0~1，相对 MaxDrop；旧行为固定 0.4）");
+            }
+            else Print("用法：/lwlite ik lowshare <0~1>");
             return;
         }
 
@@ -643,7 +660,7 @@ public sealed class Plugin : IDalamudPlugin
             case "":
             case "help":
                 OpenConfig();
-                Print("status | sun on|off | shadow on|off | clouds | clouds on|off | clouds preset light|standard|high | gear | gear on|off | camlight on|off | char | char <键> on|off | water | water <键> <值> | dof | dof dump | steps | ik | ik sig | sig | ik addr <rva> | ik test | ik lift <cm> | ik on|off | report | hud | ui");
+                Print("status | sun on|off | shadow on|off | clouds | clouds on|off | clouds preset light|standard|high | gear | gear on|off | camlight on|off | char | char <键> on|off | water | water <键> <值> | dof | dof dump | steps | ik | ik sig | sig | ik addr <rva> | ik test | ik lift <cm> | ik low on|off | ik lowshare <0~1> | ik on|off | report | hud | ui");
                 break;
 
             case "status":
@@ -710,6 +727,21 @@ public sealed class Plugin : IDalamudPlugin
                 Print(Feet.Funnel());
                 Print(Feet.Live());
                 Print($"钩子={Feet.Status}｜角色 {Feet.Characters}｜可接管见漏斗｜保持 {Feet.KeptOk}/{Feet.KeptOf}");
+                Print($"低点判定（实验）={(Config.FootIkLowGround ? "开" : "关")}｜走路下沉比例 {Config.FootIkLowWalkShare:0.##}");
+                break;
+
+            case "ik low":
+                Print($"低点判定（实验）：{(Config.FootIkLowGround ? "开" : "关")}｜走路下沉比例 {Config.FootIkLowWalkShare:0.##}（相对 MaxDrop；旧行为 0.4）");
+                break;
+
+            case "ik low on":
+                Config.FootIkLowGround = true; Save();
+                Print("低点判定（实验）：开 —— 脚底地面低于根平面时也按低点落脚，并把身体（DrawOffset.Y）压低跟着沉。");
+                break;
+
+            case "ik low off":
+                Config.FootIkLowGround = false; Save();
+                Print("低点判定（实验）：关 —— 回到 0.8.16.0 的行为（只认高点；须有一脚仍在根平面附近才沉）。");
                 break;
 
             case "ik test":

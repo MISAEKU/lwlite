@@ -136,6 +136,15 @@ public sealed class MainWindow : Window
             if (ImGui.Checkbox("下台阶时身体跟着沉（实验）##ikseen", ref seen)) { cfg.FootIkRootSeen = seen; plugin.Save(); }
             ImGui.TextDisabled("用两只脚最低的那块地面当根底下的第二意见。默认关：会改动落脚判定的输入，先确认基础手感。");
 
+            var low = cfg.FootIkLowGround;
+            if (ImGui.Checkbox("低点判定：脚底下沉也跟着走（实验）##iklow", ref low)) { cfg.FootIkLowGround = low; plugin.Save(); }
+            ImGui.TextDisabled("脚趾探到更低的地面时脚掌朝低点俯下去（最大 25°）；脚底地面低于根平面时也把身体压低去够。");
+
+            ImGui.SetNextItemWidth(240);
+            if (ImGui.SliderFloat("走路下沉比例##iklowshare", ref cfg.FootIkLowWalkShare, 0f, 1f, "%.2f"))
+                plugin.Save();
+            ImGui.TextDisabled("低点模式走路时下压可用的比例（相对 MaxDrop）。原版固定 0.4。");
+
             ImGui.SetNextItemWidth(240);
             if (ImGui.SliderFloat("裙子跟随##ikskirt", ref cfg.FootIkSkirt, 0f, 1f, "%.2f"))
                 plugin.Save();

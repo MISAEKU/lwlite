@@ -98,6 +98,16 @@ public sealed class Configuration : Dalamud.Configuration.IPluginConfiguration
     /// </summary>
     public bool FootIkRootSeen = false;
 
+    /// <summary>
+    /// 实验：低点判定（0.8.17.0）。脚趾探到比脚后跟低很多的地面时，脚掌朝低点俯下去（最大 25°，原版直接无视）；
+    /// 踩实的脚地面本身低于根平面时，两只脚都在低处也允许把身体压低（Drop → DrawOffset.Y）去够。
+    /// 默认开：这一版的实验主题。当场对比旧行为：/lwlite ik low off。
+    /// </summary>
+    public bool FootIkLowGround = true;
+
+    /// <summary>低点模式走路时身体下压可用的比例（相对 MaxDrop）。原版固定 0.4；0 = 压得最少，1 = 压到腿伸直前的极限。</summary>
+    public float FootIkLowWalkShare = 0.75f;
+
     // ── 台阶平滑 ───────────────────────────────────────────
     /// <summary>
     /// 上下楼梯时把 Position.Y 那一格一格的跳从画面上扣掉再补回（人走楼梯变平滑）。

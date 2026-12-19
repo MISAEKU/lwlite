@@ -236,6 +236,9 @@ internal sealed unsafe class FootIk : IDisposable
     internal float Response = 1f;
     internal bool RayFilter;
     internal bool RootSeen;
+    /// <summary>实验：低点判定（脚底地面低于根平面时也落脚、并把身体压低跟着沉）。</summary>
+    internal bool LowGround;
+    internal float LowWalkShare = 0.75f;
 
     /// <summary>被"去离群"拦下的地面读数次数（诊断用：这个数很大说明射线在台阶边缘反复擦边）。</summary>
     public long Outliers { get; private set; }
@@ -1167,6 +1170,8 @@ internal sealed unsafe class FootIk : IDisposable
             R = feetIn[1],
         };
         c.Plan.Response = Response;
+        c.Plan.LowGround = LowGround;
+        c.Plan.LowWalkShare = LowWalkShare;
         c.Plan.Update(inp, out var plan);
         if (c.Steps != null) c.Steps.IkDrop = c.Plan.Drop;
         LastGRoot = c.Ground[0];

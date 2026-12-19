@@ -38,6 +38,20 @@ internal sealed class FootPlan
     /// 玩家没法调；这里开个口子，手感不好时不用改代码。
     /// </summary>
     public float Response = 1f;
+
+    /// <summary>
+    /// 实验：低点判定（0.8.17.0）。打开后：
+    ///   ① 脚趾射线探到的地面比脚后跟**低**很多时（原来只认高点、低处直接无视），脚掌朝低点俯下去（最大 25°）；
+    ///   ② 踩实的脚其地面本身低于根平面时，即使两只脚都在低处，也允许身体下压（Drop → DrawOffset.Y）去够
+    ///      （原来必须至少一只脚还踩在根平面 ±5 cm 内才沉）；
+    ///   ③ 走路时下压比例放宽到 <see cref="LowWalkShare"/>（原来固定 40%）。
+    /// 下压量本身仍然受 MaxDrop 与脚踝位移的既有上限约束；只沉身体视觉偏移，不动 Position。
+    /// </summary>
+    public bool LowGround;
+
+    /// <summary>低点模式下走路时身体下压可用的比例（相对 MaxDrop；0 = 一点不压，1 = 压到腿伸直前的极限）。</summary>
+    public float LowWalkShare = 0.75f;
+
     public readonly float[] Planted = new float[2];
     public readonly float[] Follow = new float[2];
     public readonly float[] Level = new float[2];
@@ -97,7 +111,7 @@ internal sealed class FootPlan
     }
 
     /// <summary>一只脚相对根节点地面要抬多少、要俯仰多少。</summary>
-    public static void Ground(in Foot f, float gRoot, out float raise, out float pitch)
+    public static void Ground(in Foot f, float gRoot, out float raise, out float pitch, bool lowGround = false)
     {
         raise = f.GHeel - gRoot;
         pitch = 0f;
@@ -106,6 +120,12 @@ internal sealed class FootPlan
         var slopeMax = f.Span * MathF.Tan(MaxPitch) + 0.02f;
         if (MathF.Abs(rise) <= slopeMax) pitch = Math.Clamp(MathF.Atan2(rise, f.Span), -MaxPitch, MaxPitch);
         else if (rise > 0f) raise = f.GToe - gRoot;
+        // 原版只处理了"脚趾踩上更高台阶"（rise > 0）：用趾的高点当落点。
+        // 反过来，脚趾悬在更低的台阶上方（rise < 0 且低于坡面判定范围）时什么都不做 → 脚掌保持水平。
+        // 低点模式：脚掌朝低点俯下去（最大 MaxPitch = 25°）—— 脚后跟仍支在原地，不用整只脚瞬移下去，
+        // 所以站在台阶边只是脚尖自然向下搭一点，不会把脚跟压进上层台阶里。真正踩到低处（脚跟射线也变低）
+        // 时 raise 自然为负，再由下面放宽后的下压判定把身体带下去。
+        else if (lowGround) pitch = -MaxPitch;
     }
 
     public void Update(in Input inp, out Output o)
@@ -129,7 +149,7 @@ internal sealed class FootPlan
             var ft = f == 0 ? inp.L : inp.R;
             ok[f] = ft.Valid && inp.Eligible && float.IsFinite(ft.GHeel) && float.IsFinite(inp.GRoot);
             raise[f] = 0f; pitch[f] = 0f;
-            if (ok[f]) Ground(ft, inp.GRoot, out raise[f], out pitch[f]);
+            if (ok[f]) Ground(ft, inp.GRoot, out raise[f], out pitch[f], LowGround);
             var plantedTarget = 0f;
             var followTarget = 0f;
             if (ok[f])
@@ -179,6 +199,7 @@ internal sealed class FootPlan
 
         var dropTarget = 0f;
         float minRel = float.PositiveInfinity, maxRel = float.NegativeInfinity;
+        float minRelGround = float.PositiveInfinity;   // 不含台阶平滑量 X：只看"脚底地面相对根地面"
         var any = false;
         for (var f = 0; f < 2; f++)
         {
@@ -187,6 +208,7 @@ internal sealed class FootPlan
             maxRel = MathF.Max(maxRel, rel);
             if (Planted[f] < 0.5f) continue;
             minRel = MathF.Min(minRel, rel);
+            minRelGround = MathF.Min(minRelGround, Level[f] - inp.GRoot);
             any = true;
         }
 
@@ -206,7 +228,10 @@ internal sealed class FootPlan
                 walkTarget = anyLeg ? MathF.Min(walkTarget, t) : t;
                 anyLeg = true;
             }
-            walkTarget = Math.Clamp(MathF.Min(0f, walkTarget), -inp.MaxDrop * WalkDropShare, 0f);
+            var share = LowGround
+                ? Math.Clamp(float.IsFinite(LowWalkShare) ? LowWalkShare : 0.75f, 0f, 1f)
+                : WalkDropShare;
+            walkTarget = Math.Clamp(MathF.Min(0f, walkTarget), -inp.MaxDrop * share, 0f);
         }
 
         if (any || mv > 0f)
@@ -214,7 +239,13 @@ internal sealed class FootPlan
             var reach = any ? Math.Clamp(MathF.Min(0f, minRel), -inp.MaxDrop, 0f) : 0f;
             var seenUnder = float.IsFinite(inp.GRootSeen) && float.IsFinite(inp.GRoot)
                 ? Math.Clamp(inp.GRootSeen - inp.GRoot, -SeenUnderMax, 0f) : 0f;
-            dropTarget = ((any && maxRel - seenUnder > -0.05f ? reach : 0f) * (1f - mv) + walkTarget * mv) * W;
+            // 原版：至少一只脚还踩在根平面附近才肯把身体往下沉（maxRel - seenUnder > -5 cm）。
+            // 低点模式额外允许：有踩实的脚其**地面本身**低于根地面（minRelGround < 0）就沉。
+            // 注意不能把 X 去掉来算 reach —— 下台阶那一下 Position.Y 已经落到位、只是台阶平滑暂时把画面
+            // 拉高（X>0），此时地面相对根地面并不低（minRelGround≈0），不能让 Drop 与 X 叠成双重下压；
+            // 而踩上台阶的瞬间（X<0，后脚地面暂时更低）reach 用 rel（含 X）正好为 0，也不会多沉。
+            var standGate = any && (maxRel - seenUnder > -0.05f || (LowGround && minRelGround < -0.005f));
+            dropTarget = ((standGate ? reach : 0f) * (1f - mv) + walkTarget * mv) * W;
         }
         LegIk.Spring(ref Drop, ref DropV, dropTarget, 4.74f * rk / DropSettle, dt);
         Drop = Math.Clamp(Drop, -inp.MaxDrop, 0f);
