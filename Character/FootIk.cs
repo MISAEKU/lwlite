@@ -239,6 +239,9 @@ internal sealed unsafe partial class FootIk : IDisposable
     public float LastStepX { get; private set; }
     public bool LastStepHave { get; private set; }
     public bool LastStepHookReady { get; private set; }
+    public bool LastVisualHave { get; private set; }
+    public float LastVisualBase { get; private set; } = float.NaN;
+    public float LastVisualWritten { get; private set; } = float.NaN;
     public float LastW { get; private set; }
     public float LastUpL { get; private set; } = float.NaN;
     public float LastPosY { get; private set; } = float.NaN;
@@ -329,6 +332,9 @@ internal sealed unsafe partial class FootIk : IDisposable
         public readonly bool[] PreviewRayValid = new bool[5];
         public readonly bool[] PreviewRayCached = new bool[5];
         public bool HavePreview;
+        public float VisualDrop, VisualBase, VisualWritten;
+        public bool VisualHave;
+        public long VisualFrame = -1;
         public Vector2 Vel;
         public Vector2 Grad;
         public float Moving;
@@ -1022,6 +1028,23 @@ internal sealed unsafe partial class FootIk : IDisposable
         catch (Exception ex) { Fail(ex); }
     }
 
+    /// <summary>
+    /// 本地视觉下压：只写 GameObject.DrawOffset.Y，不碰 Position，因此不会改变逻辑/服务器位置。
+    /// 每帧识别游戏是否重写了基线，避免在上一帧偏移上反复累加。
+    /// </summary>
+    private void ApplyVisualDrop(GameObject* o, Chara c)
+    {
+        var cur = o->DrawOffset.Y;
+        if (!float.IsFinite(cur)) return;
+        if (!c.VisualHave || MathF.Abs(cur - c.VisualWritten) > 1e-4f) c.VisualBase = cur;
+        var drop = float.IsFinite(c.VisualDrop) ? Math.Clamp(c.VisualDrop, -1.5f, 0f) : 0f;
+        var desired = drop == 0f ? c.VisualBase : c.VisualBase + drop;
+        if (MathF.Abs(cur - desired) > 1e-5f || c.VisualHave) o->DrawOffset.Y = desired;
+        c.VisualWritten = desired;
+        c.VisualHave = drop != 0f;
+        c.VisualFrame = frame;
+    }
+
     private void SolveAll()
     {
         var mgr = GameObjectManager.Instance();
@@ -1042,11 +1065,27 @@ internal sealed unsafe partial class FootIk : IDisposable
             if (o == null || (nint)o != key || o->EntityId != c.EntityId) continue;
             if (!c.Eligible && c.Plan.W <= 0f && c.Plan.Drop == 0f)
             {
+                c.VisualDrop = 0f;
                 if (c.Steps != null) c.Steps.IkDrop = 0f;
+                ApplyVisualDrop(o, c);
                 continue;
             }
             SolveCalls++;
             Solve(o, c, dt);
+            ApplyVisualDrop(o, c);
+            if (o == player)
+            {
+                LastDrawOffset = o->DrawOffset.Y;
+                LastVisualHave = c.VisualHave;
+                LastVisualBase = c.VisualBase;
+                LastVisualWritten = c.VisualWritten;
+                if (c.Steps == null)
+                {
+                    LastOffsetBase = c.VisualBase;
+                    LastOffsetWritten = c.VisualWritten;
+                    LastOffsetApplied = c.VisualWritten - c.VisualBase;
+                }
+            }
         }
     }
 
@@ -1202,6 +1241,8 @@ internal sealed unsafe partial class FootIk : IDisposable
                + "｜Applied " + M(LastOffsetApplied, 1000f) + "｜DrawOffset " + M(LastDrawOffset, 1000f)
                + "｜Base " + M(LastOffsetBase, 1000f) + "｜Written " + M(LastOffsetWritten, 1000f)
                + "｜实际-基线 " + M(LastDrawOffset - LastOffsetBase, 1000f) + " mm"
+               + "\n本地视觉下沉=" + LastVisualHave + "｜VisualBase " + M(LastVisualBase, 1000f)
+               + "｜VisualWritten " + M(LastVisualWritten, 1000f) + "（只写 DrawOffset，不改 Position）"
                + "\n射线 " + LastRayInfo
                + (DebugLift != 0f ? "｜【模拟】左脚地面 +" + M(DebugLift, 1000f) + " mm" : "");
     }
@@ -1209,6 +1250,7 @@ internal sealed unsafe partial class FootIk : IDisposable
 
     private void Solve(GameObject* o, Chara c, float dt)
     {
+        c.VisualDrop = 0f;
         if (!TryPose(o, out var skel, out var pose, out var map, out _))
         {
             c.Plan.Reset();
@@ -1290,7 +1332,7 @@ internal sealed unsafe partial class FootIk : IDisposable
             GRootSeen = RootSeen ? c.GroundSeen : float.NaN,
             Roll = RollStrength,
             X = c.Steps?.X ?? 0f,
-            Applied = c.Steps?.Applied ?? 0f,
+            Applied = (c.Steps?.Applied ?? 0f) + (c.VisualHave ? c.VisualWritten - c.VisualBase : 0f),
             MaxLift = 0.65f * legW,
             MaxDrop = 0.4f * legW,
             Dt = dt,
@@ -1302,7 +1344,9 @@ internal sealed unsafe partial class FootIk : IDisposable
         c.Plan.LowWalkShare = LowWalkShare;
         c.Plan.LowReachTime = LowReachTime;
         c.Plan.Update(inp, out var plan);
-        if (c.Steps != null) c.Steps.IkDrop = c.Plan.Drop;
+        c.VisualDrop = c.Plan.Drop;
+        // IK 下压改由 FootIk 自己写本地视觉偏移，不再依赖 StepSmoother 是否成功建状态。
+        if (c.Steps != null) c.Steps.IkDrop = 0f;
         if (o == player)
         {
             LastShiftL = plan.ShiftL;
@@ -1400,7 +1444,17 @@ internal sealed unsafe partial class FootIk : IDisposable
 
     private void ReleaseLocked()
     {
-        foreach (var (_, c) in chars) if (c.Steps != null) c.Steps.IkDrop = 0f;
+        var mgr = GameObjectManager.Instance();
+        var objects = mgr != null ? mgr->Objects.IndexSorted : default;
+        foreach (var (key, c) in chars)
+        {
+            if (c.Steps != null) c.Steps.IkDrop = 0f;
+            if (!c.VisualHave) continue;
+            var o = c.Index < objects.Length ? objects[c.Index].Value : null;
+            if (o == null || (nint)o != key || o->EntityId != c.EntityId) continue;
+            if (MathF.Abs(o->DrawOffset.Y - c.VisualWritten) <= 1e-4f) o->DrawOffset.Y = c.VisualBase;
+            c.VisualHave = false;
+        }
         chars.Clear();
         Characters = 0;
         active = false;
