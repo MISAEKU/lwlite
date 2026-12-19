@@ -114,6 +114,8 @@ public sealed class Plugin : IDalamudPlugin
 
         // 让 IK 能脱离每帧循环单独装钩子（强制测试要用）
         try { Feet.Attach(GameInterop, SigScanner); } catch (Exception ex) { Log.Error(ex, "[LWLite] 挂接游戏服务失败"); }
+        // SetDrawOffset 最终写偏移时向 IK 取本地视觉下压（只影响显示，不改 Position）
+        Steps.ExtraDrop = Feet.VisualDropOf;
 
         Framework.Update += OnTick;
 
@@ -350,7 +352,7 @@ public sealed class Plugin : IDalamudPlugin
         {
             // 必须早于 Feet.Frame：IK 要读这一帧的台阶平滑量，并把下压量写回去
             Steps.Frame(GameInterop,
-                        Config.EnableStepSmooth && !busy,
+                        (Config.EnableStepSmooth || Config.EnableFootIk) && !busy,
                         Config.EnableStepSmooth && !busy,
                         Config.FootIkOthers && !busy,
                         Config.FootIkOthers && !busy,

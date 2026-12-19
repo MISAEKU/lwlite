@@ -24,7 +24,7 @@ namespace LightwardenLite.Character;
 /// </summary>
 internal sealed unsafe class StepSmoother : IDisposable
 {
-    private delegate void DrawPositionDelegate(GameObject* obj);
+    private delegate void DrawPositionDelegate(GameObject* obj, float x, float y, float z);
 
     private Hook<DrawPositionDelegate>? hook;
     private bool tried;
@@ -48,6 +48,19 @@ internal sealed unsafe class StepSmoother : IDisposable
     private GameObject* player;
     private bool playerAloft;
 
+    /// <summary>由足部 IK 提供的本地视觉下压（按对象地址查，返回 Y 偏移，米）。只影响本地显示。</summary>
+    internal Func<nint, float>? ExtraDrop;
+
+    private float ExtraFor(GameObject* o)
+    {
+        try
+        {
+            var v = ExtraDrop?.Invoke((nint)o) ?? 0f;
+            return float.IsFinite(v) ? Math.Clamp(v, -1.5f, 0f) : 0f;
+        }
+        catch { return 0f; }
+    }
+
     private readonly Dictionary<nint, StepState> states = new();
     private readonly List<nint> drop = new();
     private const int MaxStates = 512;
@@ -60,44 +73,17 @@ internal sealed unsafe class StepSmoother : IDisposable
         tried = true;
         try
         {
+            // 直接钩 CS 暴露的 SetDrawOffset 入口。
+            // 旧实现要求入口前 35 字节逐字节等于国际服样本，再按 E9 找落地函数；
+            // 国服入口指令布局不同时直接失败，导致 StepSmoother 整块 inactive，
+            // IK 下压写了 DrawOffset 也会在渲染前被游戏重写掉。
             var sdo = GameObject.Addresses.SetDrawOffset.Value;
             if (sdo == 0) { HookStatus = "找不到游戏的 SetDrawOffset（特征码没命中）：已关闭。"; return false; }
 
-            // SetDrawOffset 的替身：开头 35 字节固定，第 35 字节处是一条 E9 相对跳转
-            ReadOnlySpan<byte> expect = new byte[]
-            {
-                0xF3, 0x0F, 0x11, 0x89, 0xE0, 0x00, 0x00, 0x00, 0xF3, 0x0F, 0x11, 0x91, 0xE4, 0x00, 0x00, 0x00,
-                0xF3, 0x0F, 0x11, 0x99, 0xE8, 0x00, 0x00, 0x00, 0xC7, 0x81, 0xEC, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-                0x00, 0xE9,
-            };
-            var b = (byte*)sdo;
-            for (var i = 0; i < expect.Length; i++)
-            {
-                if (b[i] != expect[i])
-                {
-                    HookStatus = $"SetDrawOffset 的开头和预期不符（第 {i} 字节；游戏版本变了？）：已关闭。";
-                    Plugin.Log.Warning("[LWLite] 台阶平滑: " + HookStatus);
-                    return false;
-                }
-            }
-
-            var target = sdo + 39 + *(int*)(b + 35);
-            var sp = GameObject.Addresses.SetPosition.Value;
-            var found = false;
-            if (sp != 0)
-                for (var i = 0; i < 64 && !found; i++)
-                    if (((byte*)sp)[i] == 0xE8 && sp + i + 5 + *(int*)((byte*)sp + i + 1) == target) found = true;
-            if (!found)
-            {
-                HookStatus = "无法确认落地函数（SetPosition 没调用它；游戏版本变了？）：已关闭。";
-                Plugin.Log.Warning("[LWLite] 台阶平滑: " + HookStatus);
-                return false;
-            }
-
-            hook = interop.HookFromAddress<DrawPositionDelegate>(target, Detour);
+            hook = interop.HookFromAddress<DrawPositionDelegate>(sdo, Detour);
             hook.Enable();
-            HookStatus = $"已建立 @ 0x{target:X}";
-            Plugin.Log.Information($"[LWLite] 台阶平滑: 已钩住落地函数 @ 0x{target:X}");
+            HookStatus = $"已建立（入口直钩）@ 0x{sdo:X}";
+            Plugin.Log.Information($"[LWLite] 台阶平滑: 已钩住 SetDrawOffset 入口 @ 0x{sdo:X}");
             return true;
         }
         catch (Exception ex)
@@ -137,16 +123,22 @@ internal sealed unsafe class StepSmoother : IDisposable
         return !c->IsJumping();
     }
 
-    private void Detour(GameObject* o)
+    private void Detour(GameObject* o, float x, float y, float z)
     {
         DrawCalls++;
         // 先让游戏写它自己的偏移，我们再写最终值。
-        // 旧顺序是 Before → Original：Original 内部会重算 DrawOffset，刚好把 IK 下压覆盖掉，
-        // 于是规划里有 Drop、骨骼也有修正，躯干却始终没沉下去。
-        hook!.Original(o);
+        hook!.Original(o, x, y, z);
         if (active && o != null && Environment.CurrentManagedThreadId == frameThread)
         {
-            try { Before(o); }
+            try
+            {
+                Before(o);
+                // IK 的本地视觉下压必须加在游戏最终偏移之后；否则动画帧末尾写的值
+                // 会在 SetDrawOffset 时被游戏重写回 0。
+                var extra = ExtraFor(o);
+                if (extra != 0f && IsCharacterKind(o) && float.IsFinite(o->DrawOffset.Y))
+                    o->DrawOffset.Y += extra;
+            }
             catch (Exception ex) { Fail(ex); }
         }
     }
@@ -198,10 +190,12 @@ internal sealed unsafe class StepSmoother : IDisposable
     {
         var w = s.ToWrite();
         if (!w.HasValue) return;
-        o->DrawOffset.Y = w.Value;
-        hook!.Original(o);
-        // Original 可能再次重算偏移；唤醒渲染后再钉一次，确保最终内存就是我们要的值。
-        o->DrawOffset.Y = w.Value;
+        var x = o->DrawOffset.X;
+        var y = o->DrawOffset.Y;
+        var z = o->DrawOffset.Z;
+        hook!.Original(o, x, y, z);
+        // Frame 在渲染前主动同步：台阶平滑量 + IK 本地视觉下压一起写。
+        o->DrawOffset.Y = w.Value + ExtraFor(o);
     }
 
     /// <summary>被跟随角色的状态（它的偏移里有 IK 的下压量）；没有就 null。</summary>
@@ -312,8 +306,11 @@ internal sealed unsafe class StepSmoother : IDisposable
                     if (!s.Have) continue;
                     var o = s.Index < objects.Length ? objects[s.Index].Value : null;
                     if (o == null || (nint)o != key || o->EntityId != s.EntityId) continue;
-                    if (MathF.Abs(o->DrawOffset.Y - s.Written) <= 1e-4f) o->DrawOffset.Y = s.Base;
-                    hook.Original(o);
+                    var extra = ExtraFor(o);
+                    if (MathF.Abs(o->DrawOffset.Y - (s.Written + extra)) <= 1e-4f
+                        || MathF.Abs(o->DrawOffset.Y - s.Written) <= 1e-4f) o->DrawOffset.Y = s.Base;
+                    hook.Original(o, o->DrawOffset.X, o->DrawOffset.Y, o->DrawOffset.Z);
+                    o->DrawOffset.Y = s.Base;
                 }
             }
         }

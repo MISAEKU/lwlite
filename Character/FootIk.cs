@@ -1466,6 +1466,20 @@ internal sealed unsafe partial class FootIk : IDisposable
         catch (Exception ex) { Plugin.Log.Error(ex, "[LWLite] 足部IK: 释放失败"); }
     }
 
+    /// <summary>给 SetDrawOffset 钩子读：这个对象当前要额外下压多少米（本地视觉偏移）。</summary>
+    internal float VisualDropOf(nint key)
+    {
+        try
+        {
+            lock (gate)
+            {
+                if (!chars.TryGetValue(key, out var c) || !float.IsFinite(c.VisualDrop)) return 0f;
+                return Math.Clamp(c.VisualDrop, -1.5f, 0f);
+            }
+        }
+        catch { return 0f; }
+    }
+
     public void Dispose()
     {
         active = false;
