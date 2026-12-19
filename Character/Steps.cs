@@ -140,12 +140,15 @@ internal sealed unsafe class StepSmoother : IDisposable
     private void Detour(GameObject* o)
     {
         DrawCalls++;
+        // 先让游戏写它自己的偏移，我们再写最终值。
+        // 旧顺序是 Before → Original：Original 内部会重算 DrawOffset，刚好把 IK 下压覆盖掉，
+        // 于是规划里有 Drop、骨骼也有修正，躯干却始终没沉下去。
+        hook!.Original(o);
         if (active && o != null && Environment.CurrentManagedThreadId == frameThread)
         {
             try { Before(o); }
             catch (Exception ex) { Fail(ex); }
         }
-        hook!.Original(o);
     }
 
     private void Before(GameObject* o)
@@ -197,6 +200,8 @@ internal sealed unsafe class StepSmoother : IDisposable
         if (!w.HasValue) return;
         o->DrawOffset.Y = w.Value;
         hook!.Original(o);
+        // Original 可能再次重算偏移；唤醒渲染后再钉一次，确保最终内存就是我们要的值。
+        o->DrawOffset.Y = w.Value;
     }
 
     /// <summary>被跟随角色的状态（它的偏移里有 IK 的下压量）；没有就 null。</summary>

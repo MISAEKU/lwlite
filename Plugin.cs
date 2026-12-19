@@ -44,6 +44,7 @@ public sealed class Plugin : IDalamudPlugin
     [PluginService] internal static ICondition Conditions { get; private set; } = null!;
     [PluginService] internal static IGameInteropProvider GameInterop { get; private set; } = null!;
     [PluginService] internal static ISigScanner SigScanner { get; private set; } = null!;
+    [PluginService] internal static IGameGui GameGui { get; private set; } = null!;
 
     public const string CommandName = "/lwlite";
 
@@ -95,7 +96,7 @@ public sealed class Plugin : IDalamudPlugin
             hudWindow = new HudWindow(this);
             WindowSystem.AddWindow(mainWindow);
             WindowSystem.AddWindow(hudWindow);
-            PluginInterface.UiBuilder.Draw += WindowSystem.Draw;
+            PluginInterface.UiBuilder.Draw += DrawUi;
             PluginInterface.UiBuilder.OpenConfigUi += OpenConfig;
             PluginInterface.UiBuilder.OpenMainUi += OpenConfig;
         }
@@ -108,7 +109,7 @@ public sealed class Plugin : IDalamudPlugin
 
         CommandManager.AddHandler(CommandName, new CommandInfo(OnCommand)
         {
-            HelpMessage = "Lightwarden Lite：/lwlite status | sun on/off | shadow on/off | steps | ik | ik sig | ik addr <rva> | ik test | ik lift <cm> | ik low on/off | ik lowshare <0~1> | ik lowreach <秒> | report | ui",
+            HelpMessage = "Lightwarden Lite：/lwlite status | sun on/off | shadow on/off | steps | ik | ik scan on/off | ik sig | ik addr <rva> | ik test | ik lift <cm> | ik low on/off | ik lowshare <0~1> | ik lowreach <秒> | report | ui",
         });
 
         // 让 IK 能脱离每帧循环单独装钩子（强制测试要用）
@@ -376,8 +377,17 @@ public sealed class Plugin : IDalamudPlugin
                        Config.FootIkEmotes,
                        Config.FootIkWalk,
                        Steps);
+            Feet.TickScan(Config.FootIkScanPreview && loggedIn && !busy && !ClientState.IsGPosing);
         }
         catch (Exception ex) { LogOnce("feet", ex, "[LWLite] 足部IK模块异常"); }
+    }
+
+    private void DrawUi()
+    {
+        WindowSystem.Draw();
+        if (!Config.FootIkScanPreview) return;
+        try { Feet.DrawScan(GameGui); }
+        catch (Exception ex) { LogOnce("ikscan", ex, "[LWLite] IK 扫描预览绘制失败"); }
     }
 
     private readonly HashSet<string> loggedOnce = new();
@@ -745,6 +755,21 @@ public sealed class Plugin : IDalamudPlugin
                 Print(Feet.Live());
                 Print($"钩子={Feet.Status}｜角色 {Feet.Characters}｜可接管见漏斗｜保持 {Feet.KeptOk}/{Feet.KeptOf}");
                 Print($"低点判定（实验）={(Config.FootIkLowGround ? "开" : "关")}｜走路下沉比例 {Config.FootIkLowWalkShare:0.##}｜悬空脚吸脚时间 {Config.FootIkLowReachTime:0.##} s");
+                Print($"实时扫描预览={(Config.FootIkScanPreview ? "开" : "关")}（/lwlite ik scan on|off）");
+                break;
+
+            case "ik scan on":
+                Config.FootIkScanPreview = true; Save();
+                Print("IK 实时扫描预览：开（9×9 地形网格 + 根/脚跟/脚尖射线；每 100 ms 重扫）");
+                break;
+
+            case "ik scan off":
+                Config.FootIkScanPreview = false; Save();
+                Print("IK 实时扫描预览：关");
+                break;
+
+            case "ik scan":
+                Print($"IK 实时扫描预览：{(Config.FootIkScanPreview ? "开" : "关")}");
                 break;
 
             case "ik low":
@@ -997,7 +1022,7 @@ public sealed class Plugin : IDalamudPlugin
         CommandManager.RemoveHandler(CommandName);
         try
         {
-            PluginInterface.UiBuilder.Draw -= WindowSystem.Draw;
+            PluginInterface.UiBuilder.Draw -= DrawUi;
             PluginInterface.UiBuilder.OpenConfigUi -= OpenConfig;
             PluginInterface.UiBuilder.OpenMainUi -= OpenConfig;
             WindowSystem.RemoveAllWindows();

@@ -150,6 +150,10 @@ public sealed class MainWindow : Window
                 plugin.Save();
             ImGui.TextDisabled("站立时脚底地面低于根平面（含一脚站高处、一脚悬空）：身体视觉压低（不动 Position），这只脚伸腿吸到下方平台。");
 
+            var scan = cfg.FootIkScanPreview;
+            if (ImGui.Checkbox("实时扫描预览（地形网格 + 射线）##ikscan", ref scan)) { cfg.FootIkScanPreview = scan; plugin.Save(); }
+            ImGui.TextDisabled("游戏内画 9×9 地面网格与五条真实 IK 射线；蓝=低、绿=逻辑平面、橙=高。也可用 /lwlite ik scan on|off。");
+
             ImGui.SetNextItemWidth(240);
             if (ImGui.SliderFloat("裙子跟随##ikskirt", ref cfg.FootIkSkirt, 0f, 1f, "%.2f"))
                 plugin.Save();

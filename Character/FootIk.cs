@@ -37,7 +37,7 @@ namespace LightwardenLite.Character;
 /// 过场动画专用通道（FootIkCut）、高精度地面烘焙（WorldGround）、台阶平滑（StepSmoother）。
 /// 剩下的纯靠游戏自己的碰撞体射线（<c>BGCollisionModule.RaycastMaterialFilter</c>），不依赖任何外部程序。
 /// </summary>
-internal sealed unsafe class FootIk : IDisposable
+internal sealed unsafe partial class FootIk : IDisposable
 {
     private delegate void AnimUpdateDelegate(nint a1, nint a2);
     private Hook<AnimUpdateDelegate>? hook;
@@ -230,6 +230,15 @@ internal sealed unsafe class FootIk : IDisposable
     public float LastShiftL { get; private set; }
     public float LastShiftR { get; private set; }
     public float LastDrop { get; private set; }
+    public float LastDropTarget { get; private set; }
+    public float LastDrawOffset { get; private set; } = float.NaN;
+    public float LastOffsetBase { get; private set; } = float.NaN;
+    public float LastOffsetWritten { get; private set; } = float.NaN;
+    public float LastOffsetApplied { get; private set; }
+    public float LastStepIkDrop { get; private set; }
+    public float LastStepX { get; private set; }
+    public bool LastStepHave { get; private set; }
+    public bool LastStepHookReady { get; private set; }
     public float LastW { get; private set; }
     public float LastUpL { get; private set; } = float.NaN;
     public float LastPosY { get; private set; } = float.NaN;
@@ -237,6 +246,9 @@ internal sealed unsafe class FootIk : IDisposable
     public bool LastJumping { get; private set; }
     public bool LastEligible { get; private set; }
     public bool LastHaveRays { get; private set; }
+    public bool LastRootFallback { get; private set; }
+    public int LastSupportPinned { get; private set; } = -1;
+    public float LastEffectiveRoot { get; private set; } = float.NaN;
     public string LastRayInfo { get; private set; } = "尚无玩家射线诊断";
     public long LastPlayerFrame { get; private set; } = -1;
 
@@ -309,6 +321,14 @@ internal sealed unsafe class FootIk : IDisposable
         public readonly int[] RayRejects = new int[5];
         public float SpanL, SpanR;
         public bool HaveRays;
+        public float RootGround = float.NaN;
+        public bool RootFallback;
+        public int SupportPinned = -1;
+        public readonly Vector3[] PreviewRayStart = new Vector3[5];
+        public readonly Vector3[] PreviewRayEnd = new Vector3[5];
+        public readonly bool[] PreviewRayValid = new bool[5];
+        public readonly bool[] PreviewRayCached = new bool[5];
+        public bool HavePreview;
         public Vector2 Vel;
         public Vector2 Grad;
         public float Moving;
@@ -882,8 +902,28 @@ internal sealed unsafe class FootIk : IDisposable
         c.GroundSeen = float.IsFinite(lowest) ? lowest : float.NaN;
         c.SpanL = Horizontal(at[2] - at[1]);
         c.SpanR = Horizontal(at[4] - at[3]);
-        if (!float.IsFinite(c.Ground[0]) || MathF.Abs(c.Ground[0] - pos.Y) > 0.25f) eligible = false;
-        c.HaveRays = float.IsFinite(c.Ground[0]);
+
+        // 根射线长期打不中时，绝不能一直沿用加载当天的旧地面。Position.Y 是游戏逻辑脚平面，
+        // 在围栏/高台上它仍代表"站在哪里"；只在根射线连续 miss 后用它兜底。
+        var rootFresh = c.RayDone[0] && c.RayMisses[0] == 0 && float.IsFinite(c.Ground[0])
+                        && MathF.Abs(c.Ground[0] - pos.Y) <= 0.25f;
+        c.RootFallback = !rootFresh && (!c.RayDone[0] || c.RayMisses[0] >= 10);
+        c.RootGround = rootFresh ? c.Ground[0] : (c.RootFallback ? pos.Y : c.Ground[0]);
+        c.SupportPinned = -1;
+
+        // 单脚站高台：两根脚射线都穿过围栏沿打到下方平台时，较高的那只其实是支撑脚。
+        // 根射线失效 + 两脚都明显低于逻辑平面时，把较高脚钉回 Position.Y，另一只脚仍去低点。
+        // 只改规划输入，不改游戏 Position，也不改诊断里的原始射线读数。
+        if (c.RootFallback && LowGround && c.Moving < 0.05f)
+        {
+            var lh = c.RayDone[1] && c.RayMisses[1] < 10 ? c.Ground[1] : float.NaN;
+            var rh = c.RayDone[3] && c.RayMisses[3] < 10 ? c.Ground[3] : float.NaN;
+            if (float.IsFinite(lh) && float.IsFinite(rh) && lh < c.RootGround - 0.25f && rh < c.RootGround - 0.25f)
+                c.SupportPinned = lh >= rh ? 0 : 1;
+        }
+
+        if (!float.IsFinite(c.RootGround) || MathF.Abs(c.RootGround - pos.Y) > 0.25f) eligible = false;
+        c.HaveRays = float.IsFinite(c.RootGround);
         c.Eligible = eligible;
         if (eligible) EligibleSeen++;
 
@@ -902,10 +942,26 @@ internal sealed unsafe class FootIk : IDisposable
             LastJumping = jumping;
             LastEligible = eligible;
             LastHaveRays = c.HaveRays;
+            LastRootFallback = c.RootFallback;
+            LastSupportPinned = c.SupportPinned;
+            LastEffectiveRoot = c.RootGround;
             LastUpL = (model[map!.Foot[0]].Translation.Y - map.StandAnkle) / map.LegLength;
             LastRayInfo = "根" + RayState(c, 0)
                 + "｜左跟" + RayState(c, 1) + " 左趾" + RayState(c, 2)
                 + "｜右跟" + RayState(c, 3) + " 右趾" + RayState(c, 4);
+            c.HavePreview = true;
+            for (var i = 0; i < 5; i++)
+            {
+                var from = new Vector3(at[i].X, pos.Y + RayAbove, at[i].Z);
+                var length = i == 0 ? RayLength : FootRayLength;
+                c.PreviewRayStart[i] = from;
+                c.PreviewRayValid[i] = c.RayDone[i] && float.IsFinite(c.Ground[i]);
+                c.PreviewRayCached[i] = c.RayMisses[i] > 0 || c.RayAge[i] > 30;
+                c.PreviewRayEnd[i] = c.PreviewRayValid[i]
+                    ? new Vector3(c.RayAt[i].X, c.Ground[i], c.RayAt[i].Z)
+                    : new Vector3(from.X, from.Y - length, from.Z);
+            }
+            scanOrigin = pos;
         }
     }
 
@@ -1131,16 +1187,21 @@ internal sealed unsafe class FootIk : IDisposable
     {
         static string M(float v, float scale) => float.IsFinite(v) ? (v * scale).ToString("0") : "无";
         var rootDelta = float.IsFinite(LastGRoot) && float.IsFinite(LastPosY) ? M(LastGRoot - LastPosY, 1000f) : "无";
-        return "玩家地面 根" + M(LastGRoot, 1000f)
+        return "玩家地面 根" + M(LastGRoot, 1000f) + "（规划 " + M(LastEffectiveRoot, 1000f) + "）"
                + "｜左跟" + M(LastGHeelL, 1000f) + " 左趾" + M(LastGToeL, 1000f)
                + "｜右跟" + M(LastGHeelR, 1000f) + " 右趾" + M(LastGToeR, 1000f) + " mm"
                + "｜根-pos.Y " + rootDelta + " mm"
                + "\n状态 帧" + LastPlayerFrame + "｜Mode=" + LastMode
                + "｜Jump=" + LastJumping + "｜Eligible=" + LastEligible + "｜HaveRays=" + LastHaveRays
+               + "｜根兜底=" + LastRootFallback + "｜支撑脚=" + (LastSupportPinned < 0 ? "无" : LastSupportPinned == 0 ? "左" : "右")
                + "｜踝高比 " + (float.IsFinite(LastUpL) ? LastUpL.ToString("0.000") : "无")
                + "｜权重 " + LastW.ToString("0.00")
                + "｜修正 左" + M(LastShiftL, 1000f) + " 右" + M(LastShiftR, 1000f) + " mm"
-               + "｜下压 " + M(LastDrop, 1000f) + " mm"
+               + "｜下压 " + M(LastDrop, 1000f) + " mm（目标 " + M(LastDropTarget, 1000f) + "）"
+               + "\n躯干写入 Step=" + LastStepHookReady + "｜IkDrop " + M(LastStepIkDrop, 1000f)
+               + "｜Applied " + M(LastOffsetApplied, 1000f) + "｜DrawOffset " + M(LastDrawOffset, 1000f)
+               + "｜Base " + M(LastOffsetBase, 1000f) + "｜Written " + M(LastOffsetWritten, 1000f)
+               + "｜实际-基线 " + M(LastDrawOffset - LastOffsetBase, 1000f) + " mm"
                + "\n射线 " + LastRayInfo
                + (DebugLift != 0f ? "｜【模拟】左脚地面 +" + M(DebugLift, 1000f) + " mm" : "");
     }
@@ -1195,6 +1256,12 @@ internal sealed unsafe class FootIk : IDisposable
 
             var gh = c.Ground[1 + f * 2];
             var gt = c.Ground[2 + f * 2];
+            // 单脚高台支撑保护：原始射线仍照常显示，规划输入把较高脚钉回游戏逻辑平面。
+            if (LowGround && c.RootFallback && f == c.SupportPinned)
+            {
+                gh = c.RootGround;
+                gt = c.RootGround;
+            }
             // 诊断：只抬高"左脚底下的地面"这个输入值，后面所有逻辑一行不改
             if (f == 0 && DebugLift != 0f && float.IsFinite(gh)) gh += DebugLift;
             var hw = ToWorld(skel, H[f]);
@@ -1219,7 +1286,7 @@ internal sealed unsafe class FootIk : IDisposable
             Eligible = c.Eligible && c.HaveRays,
             SpeedWeight = c.SpeedWeight,
             Moving = mv,
-            GRoot = c.Ground[0],
+            GRoot = c.RootGround,
             GRootSeen = RootSeen ? c.GroundSeen : float.NaN,
             Roll = RollStrength,
             X = c.Steps?.X ?? 0f,
@@ -1241,7 +1308,19 @@ internal sealed unsafe class FootIk : IDisposable
             LastShiftL = plan.ShiftL;
             LastShiftR = plan.ShiftR;
             LastDrop = c.Plan.Drop;
+            LastDropTarget = plan.DropTarget;
             LastW = c.Plan.W;
+            LastDrawOffset = o->DrawOffset.Y;
+            LastStepHookReady = c.Steps != null;
+            if (c.Steps != null)
+            {
+                LastOffsetBase = c.Steps.Base;
+                LastOffsetWritten = c.Steps.Written;
+                LastOffsetApplied = c.Steps.Applied;
+                LastStepIkDrop = c.Steps.IkDrop;
+                LastStepX = c.Steps.X;
+                LastStepHave = c.Steps.Have;
+            }
         }
         if (c.Plan.W > 0f) PlanActive++;
         if (mv > 0.5f && c.Plan.W > 0.5f) walkingNow++;

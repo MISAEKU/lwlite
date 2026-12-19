@@ -116,6 +116,9 @@ public sealed class Configuration : Dalamud.Configuration.IPluginConfiguration
     /// </summary>
     public float FootIkLowReachTime = 0.25f;
 
+    /// <summary>游戏内足部扫描预览：9×9 地形网格 + 五条真实 IK 射线。默认关，打开后有少量射线开销。</summary>
+    public bool FootIkScanPreview = true;
+
     // ── 台阶平滑 ───────────────────────────────────────────
     /// <summary>
     /// 上下楼梯时把 Position.Y 那一格一格的跳从画面上扣掉再补回（人走楼梯变平滑）。
