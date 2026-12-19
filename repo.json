@@ -3,7 +3,7 @@
     "Author": "S.Ae",
     "Name": "Lightwarden Lite",
     "InternalName": "LightwardenLite",
-    "AssemblyVersion": "0.8.15.0",
+    "AssemblyVersion": "0.8.16.0",
     "Punchline": "真实太阳方向 + 足部 IK：按 Lightwarden 插件源码重写，只写游戏自己的状态",
     "Description": "按 Lightwarden 的 Dalamud 插件源码（AGPL v3）重做两个功能：① 真实太阳方向——钩游戏的环境交接函数，把光照方向改写成指向天空中看得见的太阳，于是阴影终于跟着太阳走、斜阳下有长影子；② 足部 IK——在游戏 anim.update 钩子里做两骨解析解，脚踩在台阶、斜坡、楼梯上。只读写游戏自己的状态，不接管任何像素，也不依赖 ReShade。",
     "RepoUrl": "https://github.com/MISAEKU/lwlite",
@@ -16,9 +16,9 @@
     "LoadRequiredState": 0,
     "LoadSync": false,
     "AcceptsFeedback": false,
-    "DownloadLinkInstall": "https://cdn.jsdelivr.net/gh/MISAEKU/lwlite@v0.8.15.0/dist/LightwardenLite.zip",
-    "DownloadLinkUpdate": "https://cdn.jsdelivr.net/gh/MISAEKU/lwlite@v0.8.15.0/dist/LightwardenLite.zip",
-    "DownloadLinkTesting": "https://cdn.jsdelivr.net/gh/MISAEKU/lwlite@v0.8.15.0/dist/LightwardenLite.zip",
-    "LastUpdate": 1797027629
+    "DownloadLinkInstall": "https://cdn.jsdelivr.net/gh/MISAEKU/lwlite@v0.8.16.0/dist/LightwardenLite.zip",
+    "DownloadLinkUpdate": "https://cdn.jsdelivr.net/gh/MISAEKU/lwlite@v0.8.16.0/dist/LightwardenLite.zip",
+    "DownloadLinkTesting": "https://cdn.jsdelivr.net/gh/MISAEKU/lwlite@v0.8.16.0/dist/LightwardenLite.zip",
+    "LastUpdate": 1797681175
   }
 ]
