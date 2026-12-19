@@ -99,14 +99,22 @@ public sealed class Configuration : Dalamud.Configuration.IPluginConfiguration
     public bool FootIkRootSeen = false;
 
     /// <summary>
-    /// 实验：低点判定（0.8.17.0）。脚趾探到比脚后跟低很多的地面时，脚掌朝低点俯下去（最大 25°，原版直接无视）；
-    /// 踩实的脚地面本身低于根平面时，两只脚都在低处也允许把身体压低（Drop → DrawOffset.Y）去够。
+    /// 实验：低点判定（0.8.17.0，0.8.18.0 加悬空脚吸脚）。脚趾探到比脚后跟低很多的地面时，脚掌朝低点俯下去（最大 25°）；
+    /// 站定时脚底地面低于根平面（含一只脚站在围栏/台阶上、另一只脚悬空）时，身体视觉高度按 Drop 压低、
+    /// 这只脚伸腿吸到下方平台，另一只脚仍钉在原处（Position 不动）。
     /// 默认开：这一版的实验主题。当场对比旧行为：/lwlite ik low off。
     /// </summary>
     public bool FootIkLowGround = true;
 
     /// <summary>低点模式走路时身体下压可用的比例（相对 MaxDrop）。原版固定 0.4；0 = 压得最少，1 = 压到腿伸直前的极限。</summary>
     public float FootIkLowWalkShare = 0.75f;
+
+    /// <summary>
+    /// 低点模式：站立时低处脚（含悬空脚）被"吸"到下方地面的时间常数（秒，0.05~1.5）。
+    /// 脚射线已加长到脚下 2.3 m；身体下压额度在低点模式下放宽到 MaxLift，按 Drop 把视觉高度（DrawOffset.Y）
+    /// 压到腿够得着，同时这只脚按"低处地面 + 站立踝高"放置；另一只脚仍钉在原平面。越大越慢越柔。
+    /// </summary>
+    public float FootIkLowReachTime = 0.25f;
 
     // ── 台阶平滑 ───────────────────────────────────────────
     /// <summary>

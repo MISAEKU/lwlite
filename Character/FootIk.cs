@@ -164,6 +164,9 @@ internal sealed unsafe class FootIk : IDisposable
 
     public const float StandSpeed = 0.3f, WalkSpeed = 1.0f;
     public const float RayAbove = 0.9f, RayLength = 1.6f;
+    /// <summary>脚（脚跟/脚尖）射线的长度：根平面射线只到脚下 0.7 m；悬空的脚要探到围栏/高台下方的平台，
+    /// 所以脚射线单独放长（自 pos.Y+0.9 往下 3.2 m → 够到 pos.Y 以下 2.3 m）。</summary>
+    public const float FootRayLength = 3.2f;
     public const int MaxOthers = 10;
     public const float OthersRange = 20f;
     public const float StandingHip = 0.78f, StandingAnkle = 0.12f;
@@ -239,6 +242,8 @@ internal sealed unsafe class FootIk : IDisposable
     /// <summary>实验：低点判定（脚底地面低于根平面时也落脚、并把身体压低跟着沉）。</summary>
     internal bool LowGround;
     internal float LowWalkShare = 0.75f;
+    /// <summary>实验：悬空脚（深低点）被吸到下方地面的时间常数（秒）。</summary>
+    internal float LowReachTime = 0.25f;
 
     /// <summary>被"去离群"拦下的地面读数次数（诊断用：这个数很大说明射线在台阶边缘反复擦边）。</summary>
     public long Outliers { get; private set; }
@@ -617,12 +622,12 @@ internal sealed unsafe class FootIk : IDisposable
         return l > 1e-4f ? LegIk.SideRise(normal, LegIk.Right(heelToToe / l)) : 0f;
     }
 
-    /// <summary>从脚上方 0.9 m 往下打一条 1.6 m 的射线，取地面高度与法线。</summary>
-    private static float Ray(float x, float bodyY, float z, out Vector3 normal)
+    /// <summary>从脚上方 0.9 m 往下打一条射线，取地面高度与法线。</summary>
+    private static float Ray(float x, float bodyY, float z, out Vector3 normal, float length = RayLength)
     {
         normal = Vector3.UnitY;
         var o = new Vector3(x, bodyY + RayAbove, z);
-        if (BGCollisionModule.RaycastMaterialFilter(o, new Vector3(0f, -1f, 0f), out var hit, RayLength)
+        if (BGCollisionModule.RaycastMaterialFilter(o, new Vector3(0f, -1f, 0f), out var hit, length)
             && float.IsFinite(hit.Point.Y))
         {
             Vector3 n = hit.Normal;
@@ -818,7 +823,8 @@ internal sealed unsafe class FootIk : IDisposable
             var dy = MathF.Abs(pos.Y - r.Y);
             if (!c.RayDone[i] || dh > 0.015f || dy > 0.01f || ++c.RayAge[i] > 30)
             {
-                var raw = Ray(p.X, pos.Y, p.Z, out var nrm);
+                // 根点（i=0）用原版长度（根平面语义不变）；脚（i≥1）用加长射线去够低处平台（悬空脚吸脚用）
+                var raw = Ray(p.X, pos.Y, p.Z, out var nrm, i == 0 ? RayLength : FootRayLength);
                 // 射线没打到地面（跳起的那一瞬间身体升过射线够得着的高度、腾空、或脚下是坑）：
                 // 这不是"地面高度 = NaN"，只是**这一帧没有读数**。以前把 NaN 直接写进 Ground，
                 // 一路传到 FootPlan 的 Math.Clamp(NaN) 再传进 LegIk.Solve 的 !(dl > 1e-6f) 兜底，
@@ -1172,6 +1178,7 @@ internal sealed unsafe class FootIk : IDisposable
         c.Plan.Response = Response;
         c.Plan.LowGround = LowGround;
         c.Plan.LowWalkShare = LowWalkShare;
+        c.Plan.LowReachTime = LowReachTime;
         c.Plan.Update(inp, out var plan);
         if (c.Steps != null) c.Steps.IkDrop = c.Plan.Drop;
         LastGRoot = c.Ground[0];

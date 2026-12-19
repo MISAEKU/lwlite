@@ -44,13 +44,20 @@ internal sealed class FootPlan
     ///   ① 脚趾射线探到的地面比脚后跟**低**很多时（原来只认高点、低处直接无视），脚掌朝低点俯下去（最大 25°）；
     ///   ② 踩实的脚其地面本身低于根平面时，即使两只脚都在低处，也允许身体下压（Drop → DrawOffset.Y）去够
     ///      （原来必须至少一只脚还踩在根平面 ±5 cm 内才沉）；
-    ///   ③ 走路时下压比例放宽到 <see cref="LowWalkShare"/>（原来固定 40%）。
-    /// 下压量本身仍然受 MaxDrop 与脚踝位移的既有上限约束；只沉身体视觉偏移，不动 Position。
+    ///   ③ 走路时下压比例放宽到 <see cref="LowWalkShare"/>（原来固定 40%）；
+    ///   ④ 悬空脚：站定时某只脚底下的地面低于根平面（超过 1.5×MaxDrop 的旧弃权线也照做），身体下压额度
+    ///      放宽到 MaxLift、这只脚按"低处地面 + 站立踝高"的绝对位置伸腿去够，另一只脚用 +shift 屈膝钉在原地；
+    ///      权重不再被原版那对对称 Up 门（表情/蹲姿用）判掉，按 <see cref="LowReachTime"/> 平滑"吸"过去。
+    ///      Drop 只写视觉偏移 DrawOffset.Y，不改 Position —— 游戏里"站在高处"的状态不变。
+    /// 下压量本身仍然受 MaxLift / 脚踝位移的既有上限约束；只沉身体视觉偏移，不动 Position。
     /// </summary>
     public bool LowGround;
 
     /// <summary>低点模式下走路时身体下压可用的比例（相对 MaxDrop；0 = 一点不压，1 = 压到腿伸直前的极限）。</summary>
     public float LowWalkShare = 0.75f;
+
+    /// <summary>悬空脚被"吸"到低处地面所需的时间常数（秒）；越大越慢越柔。</summary>
+    public float LowReachTime = 0.25f;
 
     public readonly float[] Planted = new float[2];
     public readonly float[] Follow = new float[2];
@@ -144,26 +151,51 @@ internal sealed class FootPlan
         Span<float> raise = stackalloc float[2];
         Span<float> pitch = stackalloc float[2];
         Span<bool> ok = stackalloc bool[2];
+        Span<bool> low = stackalloc bool[2];    // 脚底地面低于根平面（低点脚）
+        Span<bool> deep = stackalloc bool[2];   // 低得超过原版弃权线（1.5×MaxDrop）：悬空脚
+        Span<float> upCorr = stackalloc float[2];
+        var reachTime = Math.Clamp(float.IsFinite(LowReachTime) ? LowReachTime : 0.25f, 0.05f, 1.5f) / rk;
         for (var f = 0; f < 2; f++)
         {
             var ft = f == 0 ? inp.L : inp.R;
             ok[f] = ft.Valid && inp.Eligible && float.IsFinite(ft.GHeel) && float.IsFinite(inp.GRoot);
             raise[f] = 0f; pitch[f] = 0f;
             if (ok[f]) Ground(ft, inp.GRoot, out raise[f], out pitch[f], LowGround);
+            low[f] = ok[f] && LowGround && raise[f] < -0.05f;
+            deep[f] = low[f] && raise[f] < -1.5f * inp.MaxDrop;
+            // 站定时把脚掌放到"低处地面 + 站立踝高"的绝对位置：原版 shift 只是加在动画脚踝上的偏移，
+            // 悬空/下探姿势的脚踝本来就不在站立高度（Up≠0），直接用偏移会差 Up×腿长 那么多。
+            // 补偿量 = -Up×腿长（悬空脚踝偏低 Up<0 → 目标反而要往上抬回平台的踝高）。
+            var legW = ft.LegLen > 0.05f && float.IsFinite(ft.LegLen) ? ft.LegLen : 0f;
+            upCorr[f] = low[f] && mv < 0.05f && legW > 0f ? -ft.Up * legW : 0f;
             var plantedTarget = 0f;
             var followTarget = 0f;
             if (ok[f])
             {
-                var stand = (1f - LegIk.SmoothStep(0.10f, 0.18f, ft.Up)) * (1f - LegIk.SmoothStep(0.10f, 0.18f, -ft.Up));
-                var walk = (float.IsFinite(ft.Speed) ? 1f - LegIk.SmoothStep(StanceSlow, StanceFast, ft.Speed) : stand)
-                           * (1f - LegIk.SmoothStep(0.25f, 0.4f, MathF.Abs(ft.Up)));
-                plantedTarget = stand + (walk - stand) * mv;
-                followTarget = stand + (1f - stand) * mv;
+                if (low[f] && mv < 0.05f)
+                {
+                    // 站着、脚底地面低于根平面：这是低点脚 / 悬空脚，不能再套原版那对对称的 Up 门
+                    //（那套门是给表情/蹲姿用的，悬空姿势的脚踝天然不在站立高度，会被 stand=0 整个判掉）。
+                    // 深低点直接给满权重；浅低点只在脚没有抬得很高（摆腿/收起）时接管。
+                    var standLow = deep[f] ? 1f : 1f - LegIk.SmoothStep(0.25f, 0.40f, ft.Up);
+                    plantedTarget = standLow;
+                    followTarget = standLow;
+                }
+                else
+                {
+                    var stand = (1f - LegIk.SmoothStep(0.10f, 0.18f, ft.Up)) * (1f - LegIk.SmoothStep(0.10f, 0.18f, -ft.Up));
+                    var walk = (float.IsFinite(ft.Speed) ? 1f - LegIk.SmoothStep(StanceSlow, StanceFast, ft.Speed) : stand)
+                               * (1f - LegIk.SmoothStep(0.25f, 0.4f, MathF.Abs(ft.Up)));
+                    plantedTarget = stand + (walk - stand) * mv;
+                    followTarget = stand + (1f - stand) * mv;
+                }
+                // 原版的"太深就放弃接管"对 deep 脚改为由它自己伸腿去够（落点由 LegIk 夹到可达范围）
                 var rel = (Started[f] ? Level[f] - inp.GRoot : raise[f]) - inp.X;
-                if (rel > inp.MaxLift || rel < -1.5f * inp.MaxDrop) { plantedTarget = 0f; followTarget = 0f; }
+                if (rel > inp.MaxLift || (rel < -1.5f * inp.MaxDrop && !deep[f])) { plantedTarget = 0f; followTarget = 0f; }
             }
-            Planted[f] = LegIk.Approach(Planted[f], plantedTarget, dt / plantTime);
-            Follow[f] = LegIk.Approach(Follow[f], followTarget, dt / plantTime);
+            var ftTime = deep[f] ? reachTime : plantTime;
+            Planted[f] = LegIk.Approach(Planted[f], plantedTarget, dt / ftTime);
+            Follow[f] = LegIk.Approach(Follow[f], followTarget, dt / ftTime);
             if (ok[f])
             {
                 var level = inp.GRoot + raise[f];
@@ -234,9 +266,13 @@ internal sealed class FootPlan
             walkTarget = Math.Clamp(MathF.Min(0f, walkTarget), -inp.MaxDrop * share, 0f);
         }
 
+        // 低点模式：身体下压额度从 MaxDrop 放宽到 MaxLift（≈0.65 腿长）——
+        // 站在围栏/台阶上用一只脚悬空去够下面平台时，身体要能沉到让这条腿够得着的高度；
+        // 留在原平面那只脚的 +shift 补偿（抬踝屈膝）正好以 MaxLift 为上限，两者同一把尺。
+        var dropCap = LowGround ? MathF.Max(inp.MaxDrop, inp.MaxLift) : inp.MaxDrop;
         if (any || mv > 0f)
         {
-            var reach = any ? Math.Clamp(MathF.Min(0f, minRel), -inp.MaxDrop, 0f) : 0f;
+            var reach = any ? Math.Clamp(MathF.Min(0f, minRel), -dropCap, 0f) : 0f;
             var seenUnder = float.IsFinite(inp.GRootSeen) && float.IsFinite(inp.GRoot)
                 ? Math.Clamp(inp.GRootSeen - inp.GRoot, -SeenUnderMax, 0f) : 0f;
             // 原版：至少一只脚还踩在根平面附近才肯把身体往下沉（maxRel - seenUnder > -5 cm）。
@@ -248,7 +284,7 @@ internal sealed class FootPlan
             dropTarget = ((standGate ? reach : 0f) * (1f - mv) + walkTarget * mv) * W;
         }
         LegIk.Spring(ref Drop, ref DropV, dropTarget, 4.74f * rk / DropSettle, dt);
-        Drop = Math.Clamp(Drop, -inp.MaxDrop, 0f);
+        Drop = Math.Clamp(Drop, -dropCap, 0f);
         if (Drop > -1e-4f && MathF.Abs(DropV) < 1e-3f && dropTarget == 0f) { Drop = 0f; DropV = 0f; }
         o.DropTarget = dropTarget;
 
@@ -260,7 +296,16 @@ internal sealed class FootPlan
             var r = 0f;
             if (w > 0f && Started[f])
             {
-                shift = Math.Clamp(Level[f] - inp.GRoot - inp.Applied, -inp.MaxDrop * 1.5f, inp.MaxLift) * w;
+                // 悬空脚（deep）：下限放到腿长之外一点 —— 够不着时解算器自己夹到 maxR（腿伸直指向落点），
+                // 够得着就正好踩在平台上；普通脚维持原版的 1.5×MaxDrop 上限。
+                var lo = -inp.MaxDrop * 1.5f;
+                if (deep[f])
+                {
+                    var legLen = f == 0 ? inp.L.LegLen : inp.R.LegLen;
+                    if (!(legLen > 0.05f) || !float.IsFinite(legLen)) legLen = inp.MaxDrop * 2.5f;
+                    lo = -MathF.Max(inp.MaxDrop * 1.5f, legLen * 1.1f);
+                }
+                shift = Math.Clamp(Level[f] - inp.GRoot - inp.Applied + upCorr[f], lo, inp.MaxLift) * w;
                 p = PitchS[f] * w;
                 r = Math.Clamp(SideS[f] * Math.Clamp(inp.Roll, 0f, 1f) * w, -MathF.Tan(MaxRoll), MathF.Tan(MaxRoll));
                 // 只要有任何一个输入是 NaN（比如根地面这一帧没读到），Math.Clamp 会把 NaN 原样放出来。

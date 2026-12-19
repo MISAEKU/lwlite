@@ -108,7 +108,7 @@ public sealed class Plugin : IDalamudPlugin
 
         CommandManager.AddHandler(CommandName, new CommandInfo(OnCommand)
         {
-            HelpMessage = "Lightwarden Lite：/lwlite status | sun on/off | shadow on/off | steps | ik | ik sig | ik addr <rva> | ik test | ik lift <cm> | ik low on/off | ik lowshare <0~1> | report | ui",
+            HelpMessage = "Lightwarden Lite：/lwlite status | sun on/off | shadow on/off | steps | ik | ik sig | ik addr <rva> | ik test | ik lift <cm> | ik low on/off | ik lowshare <0~1> | ik lowreach <秒> | report | ui",
         });
 
         // 让 IK 能脱离每帧循环单独装钩子（强制测试要用）
@@ -367,6 +367,7 @@ public sealed class Plugin : IDalamudPlugin
             Feet.RootSeen = Config.FootIkRootSeen;
             Feet.LowGround = Config.FootIkLowGround;
             Feet.LowWalkShare = Config.FootIkLowWalkShare;
+            Feet.LowReachTime = Config.FootIkLowReachTime;
             Feet.Frame(GameInterop, SigScanner,
                        Config.EnableFootIk && !busy && !ClientState.IsGPosing,
                        Config.FootIkOthers && !busy,
@@ -426,6 +427,22 @@ public sealed class Plugin : IDalamudPlugin
                 Print($"低点判定·走路下沉比例 = {Config.FootIkLowWalkShare:0.##}（0~1，相对 MaxDrop；旧行为固定 0.4）");
             }
             else Print("用法：/lwlite ik lowshare <0~1>");
+            return;
+        }
+
+        // /lwlite ik lowreach <秒>：悬空脚被吸到下方地面的时间常数（现场调、写进配置）
+        if (a.StartsWith("ik lowreach ", StringComparison.Ordinal))
+        {
+            var txt = raw[12..].Trim();
+            if (txt.EndsWith("s", StringComparison.OrdinalIgnoreCase)) txt = txt[..^1].Trim();
+            if (float.TryParse(txt, System.Globalization.NumberStyles.Float,
+                               System.Globalization.CultureInfo.InvariantCulture, out var sec))
+            {
+                Config.FootIkLowReachTime = Math.Clamp(sec, 0.05f, 1.5f);
+                Save();
+                Print($"低点判定·悬空脚吸脚时间 = {Config.FootIkLowReachTime:0.##} s（越大越慢越柔；只在低点判定开着时有效）");
+            }
+            else Print("用法：/lwlite ik lowreach <0.05~1.5，单位秒>");
             return;
         }
 
@@ -660,7 +677,7 @@ public sealed class Plugin : IDalamudPlugin
             case "":
             case "help":
                 OpenConfig();
-                Print("status | sun on|off | shadow on|off | clouds | clouds on|off | clouds preset light|standard|high | gear | gear on|off | camlight on|off | char | char <键> on|off | water | water <键> <值> | dof | dof dump | steps | ik | ik sig | sig | ik addr <rva> | ik test | ik lift <cm> | ik low on|off | ik lowshare <0~1> | ik on|off | report | hud | ui");
+                Print("status | sun on|off | shadow on|off | clouds | clouds on|off | clouds preset light|standard|high | gear | gear on|off | camlight on|off | char | char <键> on|off | water | water <键> <值> | dof | dof dump | steps | ik | ik sig | sig | ik addr <rva> | ik test | ik lift <cm> | ik low on|off | ik lowshare <0~1> | ik lowreach <秒> | ik on|off | report | hud | ui");
                 break;
 
             case "status":
@@ -727,16 +744,16 @@ public sealed class Plugin : IDalamudPlugin
                 Print(Feet.Funnel());
                 Print(Feet.Live());
                 Print($"钩子={Feet.Status}｜角色 {Feet.Characters}｜可接管见漏斗｜保持 {Feet.KeptOk}/{Feet.KeptOf}");
-                Print($"低点判定（实验）={(Config.FootIkLowGround ? "开" : "关")}｜走路下沉比例 {Config.FootIkLowWalkShare:0.##}");
+                Print($"低点判定（实验）={(Config.FootIkLowGround ? "开" : "关")}｜走路下沉比例 {Config.FootIkLowWalkShare:0.##}｜悬空脚吸脚时间 {Config.FootIkLowReachTime:0.##} s");
                 break;
 
             case "ik low":
-                Print($"低点判定（实验）：{(Config.FootIkLowGround ? "开" : "关")}｜走路下沉比例 {Config.FootIkLowWalkShare:0.##}（相对 MaxDrop；旧行为 0.4）");
+                Print($"低点判定（实验）：{(Config.FootIkLowGround ? "开" : "关")}｜走路下沉比例 {Config.FootIkLowWalkShare:0.##}（相对 MaxDrop；旧行为 0.4）｜悬空脚吸脚时间 {Config.FootIkLowReachTime:0.##} s");
                 break;
 
             case "ik low on":
                 Config.FootIkLowGround = true; Save();
-                Print("低点判定（实验）：开 —— 脚底地面低于根平面时也按低点落脚，并把身体（DrawOffset.Y）压低跟着沉。");
+                Print("低点判定（实验）：开 —— 脚底地面低于根平面时也按低点落脚；悬空脚会伸腿吸到下方平台；身体可被低点压低。");
                 break;
 
             case "ik low off":
