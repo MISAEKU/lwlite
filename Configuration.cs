@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using Newtonsoft.Json;
 
 namespace LightwardenLite;
@@ -116,8 +116,14 @@ public sealed class Configuration : Dalamud.Configuration.IPluginConfiguration
     /// </summary>
     public float FootIkLowReachTime = 0.25f;
 
-    /// <summary>游戏内足部扫描预览：9×9 地形网格 + 五条真实 IK 射线。默认关，打开后有少量射线开销。</summary>
+    /// <summary>游戏内足部扫描预览：真实碰撞三角形网格 + 脚底足迹采样 + 五条 IK 射线。默认开。</summary>
     public bool FootIkScanPreview = true;
+
+    /// <summary>
+    /// 精确地面：直接读取游戏 BGCollision 场景里的真实地面三角形，按脚底 4×3 足迹求支撑平面
+    /// （参考 RagdollSystem / AdvancedRagdoll 的 WorldCollisionMesh）。关闭或收集失败时回退到射线。
+    /// </summary>
+    public bool FootIkExactMesh = true;
 
     // ── 台阶平滑 ───────────────────────────────────────────
     /// <summary>

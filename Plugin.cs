@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using Dalamud.Game.ClientState.Conditions;
 using Dalamud.Game.Command;
@@ -371,6 +371,7 @@ public sealed class Plugin : IDalamudPlugin
             Feet.LowGround = Config.FootIkLowGround;
             Feet.LowWalkShare = Config.FootIkLowWalkShare;
             Feet.LowReachTime = Config.FootIkLowReachTime;
+            Feet.ExactMesh = Config.FootIkExactMesh;
             Feet.Frame(GameInterop, SigScanner,
                        Config.EnableFootIk && !busy && !ClientState.IsGPosing,
                        Config.FootIkOthers && !busy,
@@ -757,12 +758,26 @@ public sealed class Plugin : IDalamudPlugin
                 Print(Feet.Live());
                 Print($"钩子={Feet.Status}｜角色 {Feet.Characters}｜可接管见漏斗｜保持 {Feet.KeptOk}/{Feet.KeptOf}");
                 Print($"低点判定（实验）={(Config.FootIkLowGround ? "开" : "关")}｜走路下沉比例 {Config.FootIkLowWalkShare:0.##}｜悬空脚吸脚时间 {Config.FootIkLowReachTime:0.##} s");
-                Print($"实时扫描预览={(Config.FootIkScanPreview ? "开" : "关")}（/lwlite ik scan on|off）");
+                Print($"精确碰撞网格={(Config.FootIkExactMesh ? "开" : "关（回退射线）")}（/lwlite ik exact on|off）｜实时扫描预览={(Config.FootIkScanPreview ? "开" : "关")}（/lwlite ik scan on|off）");
+                break;
+
+            case "ik exact":
+                Print($"精确碰撞网格：{(Config.FootIkExactMesh ? "开" : "关（回退射线）")}｜上一帧 {(Feet.LastMeshValid ? $"有效 {Feet.LastMeshTris} 三角 / {Feet.LastMeshMs:0.00} ms" : "无效（回退射线）")}｜精确脚 左{(Feet.LastExactFootL ? "精确" : "射线")} 右{(Feet.LastExactFootR ? "精确" : "射线")}");
+                break;
+
+            case "ik exact on":
+                Config.FootIkExactMesh = true; Save();
+                Print("精确碰撞网格：开 —— 直接读游戏 BGCollision 真实地面三角形，脚底 4×3 足迹拟合支撑平面（每 5 帧/移动 0.30 m 刷新）。");
+                break;
+
+            case "ik exact off":
+                Config.FootIkExactMesh = false; Save();
+                Print("精确碰撞网格：关 —— 回退到原来的单点竖直射线。");
                 break;
 
             case "ik scan on":
                 Config.FootIkScanPreview = true; Save();
-                Print("IK 实时扫描预览：开（9×9 地形网格 + 根/脚跟/脚尖射线；每 100 ms 重扫）");
+                Print("IK 实时扫描预览：开（真实碰撞三角形 + 脚底 12 点足迹 + 根/脚跟/脚尖射线；每 100 ms 更新）");
                 break;
 
             case "ik scan off":

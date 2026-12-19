@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Numerics;
 using System.Threading;
@@ -255,6 +255,16 @@ internal sealed unsafe partial class FootIk : IDisposable
     public float LastEffectiveRoot { get; private set; } = float.NaN;
     public string LastRayInfo { get; private set; } = "尚无玩家射线诊断";
     public long LastPlayerFrame { get; private set; } = -1;
+    public bool LastMeshValid { get; private set; }
+    public int LastMeshTris { get; private set; }
+    public long LastMeshSeq { get; private set; }
+    public float LastMeshMs { get; private set; }
+    public int LastMeshAge { get; private set; }
+    public bool LastExactUsed { get; private set; }
+    public bool LastExactFootL { get; private set; }
+    public bool LastExactFootR { get; private set; }
+    public int LastExactHitsL { get; private set; }
+    public int LastExactHitsR { get; private set; }
 
     private int forceLeft;
     private string? forceNote;
@@ -269,6 +279,13 @@ internal sealed unsafe partial class FootIk : IDisposable
     internal float LowWalkShare = 0.75f;
     /// <summary>实验：悬空脚（深低点）被吸到下方地面的时间常数（秒）。</summary>
     internal float LowReachTime = 0.25f;
+
+    /// <summary>
+    /// 精确地面：直接读取游戏 BGCollision 场景里角色周围的地面三角形（参考 RagdollSystem 的
+    /// WorldCollisionMesh），用脚底 4×3 足迹采样 + 平面拟合求每只脚的支撑面，替代单点竖直射线。
+    /// 关闭或收集失败时自动回退到原射线逻辑。
+    /// </summary>
+    internal bool ExactMesh = true;
 
     /// <summary>被"去离群"拦下的地面读数次数（诊断用：这个数很大说明射线在台阶边缘反复擦边）。</summary>
     public long Outliers { get; private set; }
@@ -289,6 +306,25 @@ internal sealed unsafe partial class FootIk : IDisposable
     private nint forceTargetAddr;
     private bool forceReportPending;
     private Vector3? forceBaseA;
+
+    // ── 精确碰撞网格缓存（仅本地玩家） ────────────────────────────────────────
+    private const float MeshHalf = 1.5f;
+    private const int MeshMaxTris = 9000;
+    private readonly List<Vector3> groundVerts = new();
+    private GroundTri[] groundTris = Array.Empty<GroundTri>();
+    private int groundTriCount;
+    private bool groundMeshValid;
+    private Vector3 groundMeshCenter;
+    private long groundMeshRefreshFrame = -100;
+    private long groundMeshFailedFrame = -100;
+    private double groundMeshMs;
+    private long groundMeshSeq;
+
+    // 脚底足迹：沿踝→趾方向 4 站 × 横向 3 点 = 每脚 12 采样
+    private const int FootSamples = 12;
+    private static readonly float[] SampleT = { -0.25f, 0.20f, 0.65f, 1.05f };
+    private static readonly float[] SampleL = { -1f, 0f, 1f };
+    private const float FootHalfWidth = 0.045f;
 
     private sealed class BoneMap
     {
@@ -313,6 +349,21 @@ internal sealed unsafe partial class FootIk : IDisposable
         public bool HavePos;
         public readonly Vector3[] RayAt = new Vector3[5];
         public readonly float[] Ground = { float.NaN, float.NaN, float.NaN, float.NaN, float.NaN };
+        /// <summary>原始射线读数（不受精确网格覆盖，供诊断/预览对照）。</summary>
+        public readonly float[] RayGround = { float.NaN, float.NaN, float.NaN, float.NaN, float.NaN };
+        public readonly Vector3[] RayNormal = { Vector3.UnitY, Vector3.UnitY, Vector3.UnitY, Vector3.UnitY, Vector3.UnitY };
+        public bool ExactUsed;
+        public readonly bool[] ExactFootOk = new bool[2];
+        public readonly int[] ExactHits = new int[2];
+        public readonly int[] ExactCount = new int[2];
+        public readonly Vector3[] ExactSamples = new Vector3[24];
+        public readonly bool[] ExactSampleValid = new bool[24];
+        public readonly bool[] ExactSamplePicked = new bool[24];
+        public readonly Vector3[] ExactHeel = new Vector3[2];
+        public readonly Vector3[] ExactToe = new Vector3[2];
+        public readonly float[] ExactHoldY = { float.NaN, float.NaN };
+        public readonly long[] ExactHoldFrame = { -100, -100 };
+        public int SupportPinHeld = -1;
 
         /// <summary>根底下"真正的地面"的第二意见（两只脚打到的地面里最低的那个）；原版这里是屏幕深度。</summary>
         public float GroundSeen = float.NaN;
@@ -888,13 +939,23 @@ internal sealed unsafe partial class FootIk : IDisposable
                     continue;               // 连 RayAt 都不更新，下一帧原样再试
                 }
                 if (c.RayRejects[i] > 0 && MathF.Abs(raw - c.Ground[i]) <= 0.25f) c.RayRejects[i] = 0;
+                c.RayGround[i] = raw;
+                c.RayNormal[i] = nrm;
+                c.RayAt[i] = new Vector3(p.X, pos.Y, p.Z);
                 c.Ground[i] = raw;
                 c.Normal[i] = nrm;
-                c.RayAt[i] = new Vector3(p.X, pos.Y, p.Z);
                 c.RayAge[i] = 0;
                 c.RayDone[i] = true;
                 RaysLastFrame++;
             }
+        }
+
+        // 本地玩家：刷新精确碰撞网格（3 m 盒，按移动/时间节流）并用真实三角形求根平面 + 脚底支撑面。
+        var exact = false;
+        if (o == player)
+        {
+            RefreshExactMesh(pos);
+            exact = ExactMesh && groundMeshValid && groundTriCount > 0;
         }
 
         // ── 根地面之下的第二意见（原版用屏幕深度，我们没有） ────────────────────
@@ -904,28 +965,83 @@ internal sealed unsafe partial class FootIk : IDisposable
         // 打到的地面里最低的那个当"根底下真正的地面"。站在平地上它们相等 → 完全不影响。
         var lowest = float.PositiveInfinity;
         for (var i = 1; i < 5; i++) if (float.IsFinite(c.Ground[i])) lowest = MathF.Min(lowest, c.Ground[i]);
-        c.GroundSeen = float.IsFinite(lowest) ? lowest : float.NaN;
         c.SpanL = Horizontal(at[2] - at[1]);
         c.SpanR = Horizontal(at[4] - at[3]);
 
-        // 根射线长期打不中时，绝不能一直沿用加载当天的旧地面。Position.Y 是游戏逻辑脚平面，
-        // 在围栏/高台上它仍代表"站在哪里"；只在根射线连续 miss 后用它兜底。
-        var rootFresh = c.RayDone[0] && c.RayMisses[0] == 0 && float.IsFinite(c.Ground[0])
-                        && MathF.Abs(c.Ground[0] - pos.Y) <= 0.25f;
-        c.RootFallback = !rootFresh && (!c.RayDone[0] || c.RayMisses[0] >= 10);
-        c.RootGround = rootFresh ? c.Ground[0] : (c.RootFallback ? pos.Y : c.Ground[0]);
+        if (exact)
+        {
+            c.ExactUsed = true;
+            // 根平面：在逻辑位置附近 ±0.28 m 内找最近的真实碰撞表面；找不到（脚下悬空/边沿外）就用 Position.Y。
+            if (QueryExactRoot(pos, out var exactRoot))
+            {
+                c.RootFallback = false;
+                c.RootGround = exactRoot;
+                c.Ground[0] = exactRoot;
+            }
+            else
+            {
+                c.RootFallback = true;
+                c.RootGround = pos.Y;
+            }
+
+            // 脚：用 4×3 足迹在真实碰撞三角形上求每只脚的支撑平面（含滞回，避免边沿/平台间抖动）。
+            var fallbackFwd = Vector3.Transform(map!.Forward, N(t.Rotation));
+            fallbackFwd.Y = 0f;
+            for (var f = 0; f < 2; f++)
+            {
+                var okF = QueryExactFoot(c, f, at[1 + f * 2], at[2 + f * 2], pos.Y, fallbackFwd,
+                                         out var heel, out var toe, out var nrm, out var hits);
+                c.ExactFootOk[f] = okF;
+                c.ExactHits[f] = hits;
+                if (okF)
+                {
+                    c.Ground[1 + f * 2] = heel;
+                    c.Ground[2 + f * 2] = toe;
+                    c.Normal[1 + f * 2] = nrm;
+                    c.ExactHeel[f] = new Vector3(at[1 + f * 2].X, heel, at[1 + f * 2].Z);
+                    c.ExactToe[f] = new Vector3(at[2 + f * 2].X, toe, at[2 + f * 2].Z);
+                }
+            }
+            lowest = float.PositiveInfinity;
+            for (var i = 1; i < 5; i++) if (float.IsFinite(c.Ground[i])) lowest = MathF.Min(lowest, c.Ground[i]);
+        }
+        else
+        {
+            c.ExactUsed = false;
+            c.ExactFootOk[0] = c.ExactFootOk[1] = false;
+            c.ExactHits[0] = c.ExactHits[1] = 0;
+            // 根射线长期打不中时，绝不能一直沿用加载当天的旧地面。Position.Y 是游戏逻辑脚平面，
+            // 在围栏/高台上它仍代表"站在哪里"；只在根射线连续 miss 后用它兜底。
+            var rootFresh = c.RayDone[0] && c.RayMisses[0] == 0 && float.IsFinite(c.Ground[0])
+                            && MathF.Abs(c.Ground[0] - pos.Y) <= 0.25f;
+            c.RootFallback = !rootFresh && (!c.RayDone[0] || c.RayMisses[0] >= 10);
+            c.RootGround = rootFresh ? c.Ground[0] : (c.RootFallback ? pos.Y : c.Ground[0]);
+        }
+        c.GroundSeen = float.IsFinite(lowest) ? lowest : float.NaN;
         c.SupportPinned = -1;
 
-        // 单脚站高台：两根脚射线都穿过围栏沿打到下方平台时，较高的那只其实是支撑脚。
-        // 根射线失效 + 两脚都明显低于逻辑平面时，把较高脚钉回 Position.Y，另一只脚仍去低点。
+        // 单脚站高台：两根脚射线/足迹都探到下方平台时，较高的那只其实是支撑脚。
+        // 走动时也保留保护（不再被 Moving<0.05 关掉）；用滞回避免两只脚高度接近时来回切换。
         // 只改规划输入，不改游戏 Position，也不改诊断里的原始射线读数。
-        if (c.RootFallback && LowGround && c.Moving < 0.05f)
+        if (c.RootFallback && LowGround)
         {
-            var lh = c.RayDone[1] && c.RayMisses[1] < 10 ? c.Ground[1] : float.NaN;
-            var rh = c.RayDone[3] && c.RayMisses[3] < 10 ? c.Ground[3] : float.NaN;
+            var lh = c.ExactUsed ? c.Ground[1] : (c.RayDone[1] && c.RayMisses[1] < 10 ? c.Ground[1] : float.NaN);
+            var rh = c.ExactUsed ? c.Ground[3] : (c.RayDone[3] && c.RayMisses[3] < 10 ? c.Ground[3] : float.NaN);
             if (float.IsFinite(lh) && float.IsFinite(rh) && lh < c.RootGround - 0.25f && rh < c.RootGround - 0.25f)
-                c.SupportPinned = lh >= rh ? 0 : 1;
+            {
+                var pick = lh >= rh ? 0 : 1;
+                if (c.SupportPinHeld >= 0 && c.SupportPinHeld != pick)
+                {
+                    var heldY = c.SupportPinHeld == 0 ? lh : rh;
+                    var pickY = pick == 0 ? lh : rh;
+                    if (pickY - heldY < 0.08f) pick = c.SupportPinHeld;
+                }
+                c.SupportPinned = pick;
+                c.SupportPinHeld = pick;
+            }
+            else c.SupportPinHeld = -1;
         }
+        else c.SupportPinHeld = -1;
 
         if (!float.IsFinite(c.RootGround) || MathF.Abs(c.RootGround - pos.Y) > 0.25f) eligible = false;
         c.HaveRays = float.IsFinite(c.RootGround);
@@ -954,20 +1070,305 @@ internal sealed unsafe partial class FootIk : IDisposable
             LastRayInfo = "根" + RayState(c, 0)
                 + "｜左跟" + RayState(c, 1) + " 左趾" + RayState(c, 2)
                 + "｜右跟" + RayState(c, 3) + " 右趾" + RayState(c, 4);
+            LastMeshValid = groundMeshValid && groundTriCount > 0;
+            LastMeshTris = groundTriCount;
+            LastMeshSeq = groundMeshSeq;
+            LastMeshMs = (float)groundMeshMs;
+            LastMeshAge = (int)(frame - groundMeshRefreshFrame);
+            LastExactUsed = c.ExactUsed;
+            LastExactFootL = c.ExactFootOk[0];
+            LastExactFootR = c.ExactFootOk[1];
+            LastExactHitsL = c.ExactHits[0];
+            LastExactHitsR = c.ExactHits[1];
             c.HavePreview = true;
             for (var i = 0; i < 5; i++)
             {
                 var from = new Vector3(at[i].X, pos.Y + RayAbove, at[i].Z);
                 var length = i == 0 ? RayLength : FootRayLength;
+                var rayY = c.RayGround[i];
                 c.PreviewRayStart[i] = from;
-                c.PreviewRayValid[i] = c.RayDone[i] && float.IsFinite(c.Ground[i]);
+                c.PreviewRayValid[i] = c.RayDone[i] && float.IsFinite(rayY);
                 c.PreviewRayCached[i] = c.RayMisses[i] > 0 || c.RayAge[i] > 30;
                 c.PreviewRayEnd[i] = c.PreviewRayValid[i]
-                    ? new Vector3(c.RayAt[i].X, c.Ground[i], c.RayAt[i].Z)
+                    ? new Vector3(c.RayAt[i].X, rayY, c.RayAt[i].Z)
                     : new Vector3(from.X, from.Y - length, from.Z);
             }
             scanOrigin = pos;
         }
+    }
+
+    // ── 精确碰撞网格：收集、根平面、脚底足迹平面 ─────────────────────────────
+
+    /// <summary>刷新本地玩家的真实地面三角形缓存（3 m × 3.7 m 盒）。按移动 0.30 m / 高度 0.20 m / 5 帧节流。</summary>
+    private void RefreshExactMesh(Vector3 pos)
+    {
+        if (!ExactMesh) { groundMeshValid = false; return; }
+        var dx = pos.X - groundMeshCenter.X;
+        var dz = pos.Z - groundMeshCenter.Z;
+        var dy = MathF.Abs(pos.Y - groundMeshCenter.Y);
+        var age = frame - groundMeshRefreshFrame;
+        var movedSq = dx * dx + dz * dz;
+        if (groundMeshValid)
+        {
+            // 移动/高度变化时每 4 帧刷新；原地不动降到每 30 帧（约 0.5 s）刷新一次，降低场景遍历开销。
+            var interval = (movedSq > 0.03f * 0.03f || dy > 0.03f) ? 4 : 30;
+            if (movedSq <= 0.30f * 0.30f && dy <= 0.20f && age < interval) return;
+        }
+        else if (frame - groundMeshFailedFrame < 15) return;
+
+        var min = new Vector3(pos.X - MeshHalf, pos.Y - 2.45f, pos.Z - MeshHalf);
+        var max = new Vector3(pos.X + MeshHalf, pos.Y + 1.25f, pos.Z + MeshHalf);
+        groundVerts.Clear();
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        var ok = GroundMesh.TryCollect(min, max, groundVerts, MeshMaxTris);
+        sw.Stop();
+        groundMeshMs = sw.Elapsed.TotalMilliseconds;
+        if (!ok || groundVerts.Count < 3)
+        {
+            groundMeshValid = false;
+            groundMeshFailedFrame = frame;
+            groundTriCount = 0;
+            return;
+        }
+        var need = groundVerts.Count / 3;
+        if (groundTris.Length < need) groundTris = new GroundTri[Math.Max(need, 256)];
+        groundTriCount = GroundMesh.Build(groundVerts, groundTris);
+        if (groundTriCount <= 0)
+        {
+            groundMeshValid = false;
+            groundMeshFailedFrame = frame;
+            return;
+        }
+        groundMeshValid = true;
+        groundMeshCenter = pos;
+        groundMeshRefreshFrame = frame;
+        groundMeshSeq++;
+    }
+
+    /// <summary>根平面：在逻辑位置及周围 8 个偏移点找 ±0.28 m 内最接近 Position.Y 的真实碰撞表面。</summary>
+    private bool QueryExactRoot(Vector3 pos, out float rootY)
+    {
+        rootY = float.NaN;
+        var tris = groundTris.AsSpan(0, groundTriCount);
+        const float band = 0.28f;
+        var best = float.PositiveInfinity;
+        for (var i = 0; i < 9; i++)
+        {
+            float ox, oz;
+            switch (i)
+            {
+                case 0: ox = 0f; oz = 0f; break;
+                case 1: ox = 0.10f; oz = 0f; break;
+                case 2: ox = -0.10f; oz = 0f; break;
+                case 3: ox = 0f; oz = 0.10f; break;
+                case 4: ox = 0f; oz = -0.10f; break;
+                case 5: ox = 0.08f; oz = 0.08f; break;
+                case 6: ox = 0.08f; oz = -0.08f; break;
+                case 7: ox = -0.08f; oz = 0.08f; break;
+                default: ox = -0.08f; oz = -0.08f; break;
+            }
+            if (!GroundMesh.FindNearestLevel(tris, pos.X + ox, pos.Z + oz, pos.Y, band, out var y, out _)) continue;
+            var d = MathF.Abs(y - pos.Y);
+            if (d < best) { best = d; rootY = y; }
+        }
+        return float.IsFinite(rootY);
+    }
+
+    private static int FindRoot(Span<int> parent, int i)
+    {
+        while (parent[i] != i) { parent[i] = parent[parent[i]]; i = parent[i]; }
+        return i;
+    }
+
+    /// <summary>
+    /// 用脚底足迹（沿踝→趾 4 站 × 横向 3 点）在真实碰撞三角形上求这只脚的支撑面：
+    ///   - 12 个竖直采样命中三角形 → 按高度连续性聚成不同表面；
+    ///   - 选择支撑表面时带滞回：已支撑的面只要还有采样命中就保持（脚在平台边沿不会提前掉下去），
+    ///     只有更高的面占到 ≥4 个采样才切上去；初次选择取采样数 ≥2 的最高面；
+    ///   - 用该面三角形法线 + 采样质心拟合平面，在踝/趾位置精确求 GHeel / GToe（斜坡俯仰准确，空洞处可外推）。
+    /// </summary>
+    private bool QueryExactFoot(Chara c, int f, Vector3 ankle, Vector3 toe, float posY, Vector3 fallbackFwd,
+                                out float heelY, out float toeY, out Vector3 normal, out int hits)
+    {
+        heelY = toeY = float.NaN;
+        normal = Vector3.UnitY;
+        hits = 0;
+        var tris = groundTris.AsSpan(0, groundTriCount);
+
+        var fx = toe.X - ankle.X;
+        var fz = toe.Z - ankle.Z;
+        var fl = MathF.Sqrt(fx * fx + fz * fz);
+        float ux, uz;
+        if (fl > 0.03f) { ux = fx / fl; uz = fz / fl; }
+        else
+        {
+            fl = 0.14f;
+            var bl = MathF.Sqrt(fallbackFwd.X * fallbackFwd.X + fallbackFwd.Z * fallbackFwd.Z);
+            if (bl > 1e-4f) { ux = fallbackFwd.X / bl; uz = fallbackFwd.Z / bl; }
+            else { ux = 0f; uz = 1f; }
+        }
+        // side = cross(UnitY, fwd)
+        var sx = uz;
+        var sz = -ux;
+        var top = posY + 0.9f;
+        var bottom = posY - 2.35f;
+
+        Span<float> sX = stackalloc float[FootSamples];
+        Span<float> sZ = stackalloc float[FootSamples];
+        Span<float> sY = stackalloc float[FootSamples];
+        Span<Vector3> sN = stackalloc Vector3[FootSamples];
+        Span<bool> sOk = stackalloc bool[FootSamples];
+        Span<int> parent = stackalloc int[FootSamples];
+        var baseIdx = f * FootSamples;
+        for (var k = 0; k < FootSamples; k++)
+        {
+            var st = k / 3;
+            var lt = k % 3;
+            var along = fl * SampleT[st];
+            var lat = SampleL[lt] * FootHalfWidth;
+            var px = ankle.X + ux * along + sx * lat;
+            var pz = ankle.Z + uz * along + sz * lat;
+            sX[k] = px;
+            sZ[k] = pz;
+            parent[k] = k;
+            var hit = GroundMesh.CastDown(tris, px, pz, top, bottom, out var y, out var nrm, out _);
+            sOk[k] = hit;
+            sY[k] = hit ? y : float.NaN;
+            sN[k] = nrm;
+            c.ExactSamples[baseIdx + k] = new Vector3(px, hit ? y : bottom, pz);
+            c.ExactSampleValid[baseIdx + k] = hit;
+            c.ExactSamplePicked[baseIdx + k] = false;
+        }
+
+        // 高度连续性聚类：相邻采样间允许最多约 45° 坡度，台阶突变不会并到同一个面。
+        for (var i = 0; i < FootSamples; i++)
+        {
+            if (!sOk[i]) continue;
+            for (var j = i + 1; j < FootSamples; j++)
+            {
+                if (!sOk[j]) continue;
+                var ddx = sX[i] - sX[j];
+                var ddz = sZ[i] - sZ[j];
+                var dh = MathF.Sqrt(ddx * ddx + ddz * ddz);
+                if (MathF.Abs(sY[i] - sY[j]) > 0.035f + 0.9f * dh) continue;
+                var ri = FindRoot(parent, i);
+                var rj = FindRoot(parent, j);
+                if (ri != rj) parent[rj] = ri;
+            }
+        }
+
+        Span<int> cRoot = stackalloc int[FootSamples];
+        Span<int> cCount = stackalloc int[FootSamples];
+        Span<float> cSumX = stackalloc float[FootSamples];
+        Span<float> cSumY = stackalloc float[FootSamples];
+        Span<float> cSumZ = stackalloc float[FootSamples];
+        Span<Vector3> cNrm = stackalloc Vector3[FootSamples];
+        Span<int> order = stackalloc int[FootSamples];
+        var nc = 0;
+        for (var i = 0; i < FootSamples; i++)
+        {
+            if (!sOk[i]) continue;
+            var r = FindRoot(parent, i);
+            var ci = -1;
+            for (var k = 0; k < nc; k++)
+            {
+                if (cRoot[k] != r) continue;
+                ci = k;
+                break;
+            }
+            if (ci < 0)
+            {
+                ci = nc++;
+                cRoot[ci] = r;
+                cCount[ci] = 0;
+                cSumX[ci] = cSumY[ci] = cSumZ[ci] = 0f;
+                cNrm[ci] = Vector3.Zero;
+            }
+            cCount[ci]++;
+            cSumX[ci] += sX[i];
+            cSumY[ci] += sY[i];
+            cSumZ[ci] += sZ[i];
+            cNrm[ci] += sN[i];
+        }
+        if (nc == 0)
+        {
+            c.ExactHoldY[f] = float.NaN;
+            c.ExactHoldFrame[f] = -100;
+            c.ExactCount[f] = 0;
+            return false;
+        }
+        for (var i = 0; i < nc; i++) order[i] = i;
+        for (var i = 0; i < nc; i++)
+        for (var j = i + 1; j < nc; j++)
+        {
+            var yi = cSumY[order[i]] / cCount[order[i]];
+            var yj = cSumY[order[j]] / cCount[order[j]];
+            if (yj > yi) { var t = order[i]; order[i] = order[j]; order[j] = t; }
+        }
+
+        var highest = order[0];
+        var prevFresh = c.ExactHoldFrame[f] >= frame - 6 && float.IsFinite(c.ExactHoldY[f]);
+        var prev = -1;
+        if (prevFresh)
+        {
+            var bestD = 0.14f;
+            for (var k = 0; k < nc; k++)
+            {
+                var ci = order[k];
+                var my = cSumY[ci] / cCount[ci];
+                var d = MathF.Abs(my - c.ExactHoldY[f]);
+                if (d < bestD) { bestD = d; prev = ci; }
+            }
+        }
+        int pick;
+        if (prev >= 0)
+        {
+            var prevMean = cSumY[prev] / cCount[prev];
+            var hiMean = cSumY[highest] / cCount[highest];
+            if (highest == prev) pick = prev;
+            else if (cCount[highest] >= 4 && hiMean > prevMean + 0.08f) pick = highest;
+            else pick = prev;
+        }
+        else
+        {
+            pick = highest;
+            for (var k = 0; k < nc; k++)
+            {
+                var ci = order[k];
+                if (cCount[ci] >= 2) { pick = ci; break; }
+            }
+        }
+
+        var cnt = cCount[pick];
+        var planeCx = cSumX[pick] / cnt;
+        var planeCy = cSumY[pick] / cnt;
+        var planeCz = cSumZ[pick] / cnt;
+        var nn = cNrm[pick];
+        var nl = nn.Length();
+        nn = nl > 1e-4f ? nn / nl : Vector3.UnitY;
+        if (!(nn.Y > 0.3f) || !float.IsFinite(nn.X + nn.Y + nn.Z)) nn = Vector3.UnitY;
+
+        var holdRoot = cRoot[pick];
+        for (var k = 0; k < FootSamples; k++)
+        {
+            if (sOk[k] && FindRoot(parent, k) == holdRoot)
+                c.ExactSamplePicked[baseIdx + k] = true;
+        }
+
+        float PlaneY(float x, float z)
+        {
+            var y = planeCy - (nn.X * (x - planeCx) + nn.Z * (z - planeCz)) / nn.Y;
+            return Math.Clamp(y, planeCy - 0.45f, planeCy + 0.45f);
+        }
+        heelY = PlaneY(ankle.X, ankle.Z);
+        toeY = PlaneY(toe.X, toe.Z);
+        if (!float.IsFinite(heelY + toeY)) return false;
+        normal = nn;
+        hits = cnt;
+        c.ExactHoldY[f] = planeCy;
+        c.ExactHoldFrame[f] = frame;
+        c.ExactCount[f] = cnt;
+        return true;
     }
 
     private static string RayState(Chara c, int i)
@@ -1228,6 +1629,11 @@ internal sealed unsafe partial class FootIk : IDisposable
                + "｜提交-基线 " + M(LastSubmittedY - LastOffsetBase, 1000f) + " mm"
                + "\n本地视觉下沉=" + LastVisualHave + "｜VisualBase " + M(LastVisualBase, 1000f)
                + "｜VisualWritten " + M(LastVisualWritten, 1000f) + "（只经落地函数提交，不改 Position）"
+               + "\n精确网格 " + (LastMeshValid
+                    ? $"True｜三角 {LastMeshTris}｜刷新 {LastMeshMs:0.00} ms｜缓存 {LastMeshAge} 帧｜序号 {LastMeshSeq}"
+                    : "False（回退射线）")
+               + "｜精确脚 左" + (LastExactUsed ? (LastExactFootL ? $"精确({LastExactHitsL}点)" : "回退射线") : "未用")
+               + " 右" + (LastExactUsed ? (LastExactFootR ? $"精确({LastExactHitsR}点)" : "回退射线") : "未用")
                + "\n射线 " + LastRayInfo
                + (DebugLift != 0f ? "｜【模拟】左脚地面 +" + M(DebugLift, 1000f) + " mm" : "");
     }
