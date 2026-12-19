@@ -126,21 +126,36 @@ internal sealed unsafe class StepSmoother : IDisposable
     private void Detour(GameObject* o, float x, float y, float z)
     {
         DrawCalls++;
-        // 先让游戏写它自己的偏移，我们再写最终值。
-        hook!.Original(o, x, y, z);
-        if (active && o != null && Environment.CurrentManagedThreadId == frameThread)
+        if (o == null)
+        {
+            hook!.Original(o, x, y, z);
+            return;
+        }
+        if (active && Environment.CurrentManagedThreadId == frameThread)
         {
             try
             {
-                Before(o);
-                // IK 的本地视觉下压必须加在游戏最终偏移之后；否则动画帧末尾写的值
-                // 会在 SetDrawOffset 时被游戏重写回 0。
-                var extra = ExtraFor(o);
-                if (extra != 0f && IsCharacterKind(o) && float.IsFinite(o->DrawOffset.Y))
-                    o->DrawOffset.Y += extra;
+                if (IsCharacterKind(o) && (others || o == player))
+                {
+                    // Original 是"提交到渲染变换"的落地函数：只改字段不传给它，画面不会动。
+                    // 先把游戏传入的基线放进字段，让 Before 的基线检测读到真实值；
+                    // 然后算出台阶平滑修正，再叠加 IK 本地视觉下压，最终一起传给 Original。
+                    o->DrawOffset.X = x;
+                    o->DrawOffset.Y = y;
+                    o->DrawOffset.Z = z;
+                    Before(o);
+                    var finalY = o->DrawOffset.Y;
+                    var extra = ExtraFor(o);
+                    if (extra != 0f && float.IsFinite(finalY)) finalY += extra;
+                    o->DrawOffset.Y = finalY;
+                    hook!.Original(o, x, finalY, z);
+                    o->DrawOffset.Y = finalY;
+                    return;
+                }
             }
             catch (Exception ex) { Fail(ex); }
         }
+        hook!.Original(o, x, y, z);
     }
 
     private void Before(GameObject* o)
@@ -191,11 +206,12 @@ internal sealed unsafe class StepSmoother : IDisposable
         var w = s.ToWrite();
         if (!w.HasValue) return;
         var x = o->DrawOffset.X;
-        var y = o->DrawOffset.Y;
         var z = o->DrawOffset.Z;
-        hook!.Original(o, x, y, z);
-        // Frame 在渲染前主动同步：台阶平滑量 + IK 本地视觉下压一起写。
-        o->DrawOffset.Y = w.Value + ExtraFor(o);
+        // Frame 在渲染前主动同步：台阶平滑量 + IK 本地视觉下压一起传给落地函数。
+        var finalY = w.Value + ExtraFor(o);
+        o->DrawOffset.Y = finalY;
+        hook!.Original(o, x, finalY, z);
+        o->DrawOffset.Y = finalY;
     }
 
     /// <summary>被跟随角色的状态（它的偏移里有 IK 的下压量）；没有就 null。</summary>
@@ -308,9 +324,12 @@ internal sealed unsafe class StepSmoother : IDisposable
                     if (o == null || (nint)o != key || o->EntityId != s.EntityId) continue;
                     var extra = ExtraFor(o);
                     if (MathF.Abs(o->DrawOffset.Y - (s.Written + extra)) <= 1e-4f
-                        || MathF.Abs(o->DrawOffset.Y - s.Written) <= 1e-4f) o->DrawOffset.Y = s.Base;
-                    hook.Original(o, o->DrawOffset.X, o->DrawOffset.Y, o->DrawOffset.Z);
-                    o->DrawOffset.Y = s.Base;
+                        || MathF.Abs(o->DrawOffset.Y - s.Written) <= 1e-4f)
+                    {
+                        o->DrawOffset.Y = s.Base;
+                        hook.Original(o, o->DrawOffset.X, s.Base, o->DrawOffset.Z);
+                        o->DrawOffset.Y = s.Base;
+                    }
                 }
             }
         }
