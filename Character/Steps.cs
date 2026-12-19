@@ -24,7 +24,7 @@ namespace LightwardenLite.Character;
 /// </summary>
 internal sealed unsafe class StepSmoother : IDisposable
 {
-    private delegate void DrawPositionDelegate(GameObject* obj, float x, float y, float z);
+    private delegate void DrawPositionDelegate(GameObject* obj);
 
     private Hook<DrawPositionDelegate>? hook;
     private bool tried;
@@ -38,6 +38,9 @@ internal sealed unsafe class StepSmoother : IDisposable
     public float Largest { get; private set; }
     public int Tracked => states.Count;
     public int DrawCalls { get; private set; }
+    public float LastSubmittedY { get; private set; } = float.NaN;
+    public float LastExtra { get; private set; }
+    public bool LastLandingHit { get; private set; }
 
     private bool active, others, smooth, smoothOthers;
     private float omega = 31.6f, maxStep = 0.7f;
@@ -73,17 +76,33 @@ internal sealed unsafe class StepSmoother : IDisposable
         tried = true;
         try
         {
-            // 直接钩 CS 暴露的 SetDrawOffset 入口。
-            // 旧实现要求入口前 35 字节逐字节等于国际服样本，再按 E9 找落地函数；
-            // 国服入口指令布局不同时直接失败，导致 StepSmoother 整块 inactive，
-            // IK 下压写了 DrawOffset 也会在渲染前被游戏重写掉。
             var sdo = GameObject.Addresses.SetDrawOffset.Value;
             if (sdo == 0) { HookStatus = "找不到游戏的 SetDrawOffset（特征码没命中）：已关闭。"; return false; }
 
-            hook = interop.HookFromAddress<DrawPositionDelegate>(sdo, Detour);
+            // 国服运行时会把入口前 8 字节换成跳转桩（FF 24 25 ...），所以不能逐字节校验入口。
+            // 入口本体仍会写 DrawOffset.X/Y/Z 后按 E9 跳到落地函数；找到那条 E9 并钩它的目标。
+            var b = (byte*)sdo;
+            var target = (nint)0;
+            var e9At = -1;
+            for (var i = 20; i < 80; i++)
+            {
+                if (b[i] != 0xE9) continue;
+                var rel = *(int*)(b + i + 1);
+                if (rel <= 0 || rel > 0x100000) continue;
+                e9At = i;
+                target = sdo + i + 5 + rel;
+                break;
+            }
+            if (e9At < 0 || target == 0)
+            {
+                HookStatus = "SetDrawOffset 入口中找不到 E9 落地跳转：已关闭。";
+                return false;
+            }
+
+            hook = interop.HookFromAddress<DrawPositionDelegate>(target, Detour);
             hook.Enable();
-            HookStatus = $"已建立（入口直钩）@ 0x{sdo:X}";
-            Plugin.Log.Information($"[LWLite] 台阶平滑: 已钩住 SetDrawOffset 入口 @ 0x{sdo:X}");
+            HookStatus = $"已建立（落地函数 @ 0x{target:X}，入口 E9 +{e9At}）";
+            Plugin.Log.Information($"[LWLite] 台阶平滑: 已钩住 SetDrawOffset 落地函数 @ 0x{target:X}（入口 +{e9At}）");
             return true;
         }
         catch (Exception ex)
@@ -123,39 +142,18 @@ internal sealed unsafe class StepSmoother : IDisposable
         return !c->IsJumping();
     }
 
-    private void Detour(GameObject* o, float x, float y, float z)
+    private void Detour(GameObject* o)
     {
         DrawCalls++;
-        if (o == null)
+        // 和原版 Lightwarden 一致：落地函数读取 DrawOffset 字段来更新角色渲染节点。
+        // 必须在调用 Original 之前把字段改好（台阶平滑 + IK 本地视觉下压），Original 才看得到新值。
+        if (active && o != null && Environment.CurrentManagedThreadId == frameThread)
         {
-            hook!.Original(o, x, y, z);
-            return;
-        }
-        if (active && Environment.CurrentManagedThreadId == frameThread)
-        {
-            try
-            {
-                if (IsCharacterKind(o) && (others || o == player))
-                {
-                    // Original 是"提交到渲染变换"的落地函数：只改字段不传给它，画面不会动。
-                    // 先把游戏传入的基线放进字段，让 Before 的基线检测读到真实值；
-                    // 然后算出台阶平滑修正，再叠加 IK 本地视觉下压，最终一起传给 Original。
-                    o->DrawOffset.X = x;
-                    o->DrawOffset.Y = y;
-                    o->DrawOffset.Z = z;
-                    Before(o);
-                    var finalY = o->DrawOffset.Y;
-                    var extra = ExtraFor(o);
-                    if (extra != 0f && float.IsFinite(finalY)) finalY += extra;
-                    o->DrawOffset.Y = finalY;
-                    hook!.Original(o, x, finalY, z);
-                    o->DrawOffset.Y = finalY;
-                    return;
-                }
-            }
+            try { Before(o); }
             catch (Exception ex) { Fail(ex); }
+            LastLandingHit = true;
         }
-        hook!.Original(o, x, y, z);
+        hook!.Original(o);
     }
 
     private void Before(GameObject* o)
@@ -199,19 +197,21 @@ internal sealed unsafe class StepSmoother : IDisposable
         s.Remember(x, y, z);
         var w = s.ToWrite();
         if (w.HasValue) o->DrawOffset.Y = w.Value;
+        var extra = ExtraFor(o);
+        if (extra != 0f && float.IsFinite(o->DrawOffset.Y)) o->DrawOffset.Y += extra;
+        LastExtra = extra;
+        LastSubmittedY = o->DrawOffset.Y;
     }
 
     private void Put(GameObject* o, StepState s)
     {
         var w = s.ToWrite();
         if (!w.HasValue) return;
-        var x = o->DrawOffset.X;
-        var z = o->DrawOffset.Z;
-        // Frame 在渲染前主动同步：台阶平滑量 + IK 本地视觉下压一起传给落地函数。
-        var finalY = w.Value + ExtraFor(o);
-        o->DrawOffset.Y = finalY;
-        hook!.Original(o, x, finalY, z);
-        o->DrawOffset.Y = finalY;
+        var extra = ExtraFor(o);
+        o->DrawOffset.Y = w.Value + extra;
+        hook!.Original(o);
+        LastExtra = extra;
+        LastSubmittedY = o->DrawOffset.Y;
     }
 
     /// <summary>被跟随角色的状态（它的偏移里有 IK 的下压量）；没有就 null。</summary>
@@ -322,14 +322,10 @@ internal sealed unsafe class StepSmoother : IDisposable
                     if (!s.Have) continue;
                     var o = s.Index < objects.Length ? objects[s.Index].Value : null;
                     if (o == null || (nint)o != key || o->EntityId != s.EntityId) continue;
-                    var extra = ExtraFor(o);
-                    if (MathF.Abs(o->DrawOffset.Y - (s.Written + extra)) <= 1e-4f
-                        || MathF.Abs(o->DrawOffset.Y - s.Written) <= 1e-4f)
-                    {
-                        o->DrawOffset.Y = s.Base;
-                        hook.Original(o, o->DrawOffset.X, s.Base, o->DrawOffset.Z);
-                        o->DrawOffset.Y = s.Base;
-                    }
+                    // 释放时无论 Extra 是否已清空，都把落地函数提交回游戏基线。
+                    o->DrawOffset.Y = s.Base;
+                    hook.Original(o);
+                    o->DrawOffset.Y = s.Base;
                 }
             }
         }

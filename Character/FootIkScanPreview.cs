@@ -121,7 +121,7 @@ internal sealed unsafe partial class FootIk
         dl.AddText(new Vector2(x0 + 196f, y0 + 29f), Pack(1f, 0.55f, 0.2f, 1f), "橙=高");
         dl.AddText(new Vector2(x0 + 10f, y0 + 50f), white,
             $"命中 {scanHits}/{scanPoints.Length}｜根兜底 {LastRootFallback}｜支撑 {(LastSupportPinned < 0 ? "无" : LastSupportPinned == 0 ? "左" : "右")}");
-        var actualDrop = LastDrawOffset - LastOffsetBase;
+        var actualDrop = LastSubmittedY - LastOffsetBase;
         var dropCol = MathF.Abs(actualDrop - LastDrop) > 0.05f ? Pack(1f, 0.3f, 0.3f, 1f) : Pack(0.3f, 1f, 0.45f, 1f);
         dl.AddText(new Vector2(x0 + 10f, y0 + 71f), dropCol,
             $"躯干 规划 {Mm(LastDrop)} / 实际 {Mm(actualDrop)} mm");
