@@ -14,6 +14,9 @@ namespace LightwardenLite.Character;
 internal sealed class FootPlan
 {
     public const float MaxPitch = 0.4363f;
+    /// <summary>精确网格同一坡面允许的最大俯仰（约 43°）：原版 25° 上限只适用于射线把陡坡当台阶的情况；
+    /// 对同一连续坡面放宽，上/下陡斜坡时脚掌才能真正贴住坡面。</summary>
+    public const float MaxPitchExact = 0.75f;
     public const float MaxRoll = 0.2618f;
     public const float WeightTime = 0.2f;
     public const float PlantTime = 0.15f;
@@ -87,6 +90,9 @@ internal sealed class FootPlan
         public float Speed;
         public float HipDy, HipDh, LegLen;
         public float Side;
+        /// <summary>支撑面法线 Y（1 = 水平平台；明显小于 1 = 斜坡）。斜坡上的高差交给脚部 IK 跟随，
+        /// 不能当成"低平台"去压整个身体，否则上下坡会一路把人物往下拽。</summary>
+        public float NormalY;
         /// <summary>这只脚的地面来自真实碰撞网格的同一支撑面（GHeel/GToe 是同一平面的外推）。
         /// 此时不能再把"脚尖比脚跟低"当成跨平台深低点接管，否则陡坡/楼梯上会把整个人往下拽。</summary>
         public bool Exact;
@@ -97,6 +103,8 @@ internal sealed class FootPlan
         public bool Eligible;
         public float SpeedWeight;
         public float Moving;
+        /// <summary>角色几乎没有位移（站立 / 原地转身）：低点下沉期间两只脚必须钉在各自平台上。</summary>
+        public bool InPlace;
         public float GRoot;
         /// <summary>根位置本身命中真实地面（非兜底），可作为下沉锚点。</summary>
         public bool RootGrounded;
@@ -142,6 +150,12 @@ internal sealed class FootPlan
         pitch = 0f;
         if (!(f.Span > 0.04f) || !float.IsFinite(f.GToe)) return;
         var rise = f.GToe - f.GHeel;
+        if (f.Exact)
+        {
+            // 精确网格：GHeel/GToe 来自同一张支撑平面，rise/span 就是真实坡度，直接按坡面俯仰（不触发跨平台接管）。
+            pitch = Math.Clamp(MathF.Atan2(rise, f.Span), -MaxPitchExact, MaxPitchExact);
+            return;
+        }
         var slopeMax = f.Span * MathF.Tan(MaxPitch) + 0.02f;
         if (MathF.Abs(rise) <= slopeMax) pitch = Math.Clamp(MathF.Atan2(rise, f.Span), -MaxPitch, MaxPitch);
         else if (rise > 0f) raise = f.GToe - gRoot;
@@ -192,7 +206,10 @@ internal sealed class FootPlan
             // 没有这个死区，脚在台阶/平台边沿轻微起伏时 deep 会逐帧翻转，Drop 目标就在 0 与最低点之间抽。
             var wasLow = LowHold[f];
             var wasDeep = DeepHold[f];
-            var lowNow = ok[f] && LowGround && (raise[f] < -0.05f || (wasLow && raise[f] < -0.02f));
+            // 斜坡（法线明显倾斜）上的高差是连续地形，不是"低平台"：只让脚部 IK 俯仰/伸腿跟随，不触发身体下沉。
+            // 否则下坡时前脚永远低于根平面、上坡时后脚永远低于根平面，身体会被一路往下拽/IK 看似失效。
+            var onSlope = ok[f] && ft.NormalY > 0.001f && ft.NormalY < 0.985f;
+            var lowNow = ok[f] && LowGround && !onSlope && (raise[f] < -0.05f || (wasLow && raise[f] < -0.02f));
             LowHold[f] = lowNow;
             var deepNow = lowNow && (raise[f] < -1.5f * inp.MaxDrop || (wasDeep && raise[f] < -1.15f * inp.MaxDrop));
             DeepHold[f] = deepNow;
@@ -239,7 +256,7 @@ internal sealed class FootPlan
                 }
                 // 低点模式下身体已经下沉、脚又没有在平移（站立 / 原地转身）时，两只脚都必须钉死在自己的平台上。
                 // 原版 Up 门会在转身动画抬脚（Up>0.1）时把高台那只脚的权重清零，脚就脱离平台、被已下沉的身体带进地里。
-                if (LowGround && mv < 0.15f && (DropActive || Drop < -0.02f))
+                if (LowGround && inp.InPlace && (DropActive || Drop < -0.02f))
                 {
                     plantedTarget = 1f;
                     followTarget = 1f;
