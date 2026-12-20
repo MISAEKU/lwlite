@@ -16,7 +16,7 @@ namespace LightwardenLite;
 [Serializable]
 public sealed class Configuration : Dalamud.Configuration.IPluginConfiguration
 {
-    public int Version { get; set; } = 11;
+    public int Version { get; set; } = 12;
 
     /// <summary>屏幕左上角状态牌。</summary>
     public bool ShowHud = true;
@@ -105,13 +105,6 @@ public sealed class Configuration : Dalamud.Configuration.IPluginConfiguration
     /// 默认开：这一版的实验主题。当场对比旧行为：/lwlite ik low off。
     /// </summary>
     public bool FootIkLowGround = true;
-
-    /// <summary>
-    /// 低点模式下身体下沉的统一上限比例（站立与移动共用同一把尺，0~1）。
-    /// 1 = 可用满 dropCap = max(MaxDrop, MaxLift)；0.8.21.0 起不再对"走路"单独打折，
-    /// 因为那会让下沉判定一移动就丢失。
-    /// </summary>
-    public float FootIkLowWalkShare = 1f;
 
     /// <summary>
     /// 低点模式：站立时低处脚（含悬空脚）被"吸"到下方地面的时间常数（秒，0.05~1.5）。

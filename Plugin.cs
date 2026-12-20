@@ -109,7 +109,7 @@ public sealed class Plugin : IDalamudPlugin
 
         CommandManager.AddHandler(CommandName, new CommandInfo(OnCommand)
         {
-            HelpMessage = "Lightwarden Lite：/lwlite status | sun on/off | shadow on/off | steps | ik | ik scan on/off | ik sig | ik addr <rva> | ik test | ik lift <cm> | ik low on/off | ik lowshare <0~1> | ik lowreach <秒> | report | ui",
+            HelpMessage = "Lightwarden Lite：/lwlite status | sun on/off | shadow on/off | steps | ik | ik scan on/off | ik sig | ik addr <rva> | ik test | ik lift <cm> | ik low on/off | ik lowreach <秒> | report | ui",
         });
 
         // 让 IK 能脱离每帧循环单独装钩子（强制测试要用）
@@ -221,6 +221,14 @@ public sealed class Plugin : IDalamudPlugin
             Config.WaterSharp = 30f;
             Config.WaterRipple = 4f;
             Log.Information("[LWLite] 配置已迁移到 v11：打开水面反射；水面数值仍由原版提供（可用「接管水面数值」改为自己写）");
+        }
+
+        // v12：低点模式的下沉上限固定为 max(MaxDrop, MaxLift)，移除可把 cap 乘成 0 的比例开关
+        // FootIkLowWalkShare（0.8.21.0 的现场配置残留 0 导致整个下沉恒关、腿只能一直伸直）。
+        if (Config.Version < 12)
+        {
+            Config.Version = 12;
+            Log.Information("[LWLite] 配置已迁移到 v12：移除 FootIkLowWalkShare（旧值即使为 0 也不再影响下沉）");
         }
 
         if (Config.Version != saveMark) { Save(); saveMark = Config.Version; }
@@ -369,7 +377,6 @@ public sealed class Plugin : IDalamudPlugin
             Feet.RayFilter = Config.FootIkRayFilter;
             Feet.RootSeen = Config.FootIkRootSeen;
             Feet.LowGround = Config.FootIkLowGround;
-            Feet.LowWalkShare = Config.FootIkLowWalkShare;
             Feet.LowReachTime = Config.FootIkLowReachTime;
             Feet.ExactMesh = Config.FootIkExactMesh;
             Feet.Frame(GameInterop, SigScanner,
@@ -425,21 +432,6 @@ public sealed class Plugin : IDalamudPlugin
                     : $"模拟抬高：把左脚底下的地面抬高 {cm:0.#} cm —— 只改了这一条输入，后面全照常跑。看左脚有没有抬起来；/lwlite ik lift 0 关掉。");
             }
             else Print("用法：/lwlite ik lift <0~40，单位厘米>");
-            return;
-        }
-
-        // /lwlite ik lowshare <0~1>：低点判定（实验）里走路时身体下沉比例，现场调、写进配置
-        if (a.StartsWith("ik lowshare ", StringComparison.Ordinal))
-        {
-            var txt = raw[12..].Trim();
-            if (float.TryParse(txt, System.Globalization.NumberStyles.Float,
-                               System.Globalization.CultureInfo.InvariantCulture, out var sh))
-            {
-                Config.FootIkLowWalkShare = Math.Clamp(sh, 0f, 1f);
-                Save();
-                Print($"低点判定·下沉上限比例 = {Config.FootIkLowWalkShare:0.##}（0~1，站/走统一，1 = 满 dropCap；旧版走路单独打折已取消）");
-            }
-            else Print("用法：/lwlite ik lowshare <0~1>");
             return;
         }
 
@@ -690,7 +682,7 @@ public sealed class Plugin : IDalamudPlugin
             case "":
             case "help":
                 OpenConfig();
-                Print("status | sun on|off | shadow on|off | clouds | clouds on|off | clouds preset light|standard|high | gear | gear on|off | camlight on|off | char | char <键> on|off | water | water <键> <值> | dof | dof dump | steps | ik | ik sig | sig | ik addr <rva> | ik test | ik lift <cm> | ik low on|off | ik lowshare <0~1> | ik lowreach <秒> | ik on|off | report | hud | ui");
+                Print("status | sun on|off | shadow on|off | clouds | clouds on|off | clouds preset light|standard|high | gear | gear on|off | camlight on|off | char | char <键> on|off | water | water <键> <值> | dof | dof dump | steps | ik | ik sig | sig | ik addr <rva> | ik test | ik lift <cm> | ik low on|off | ik lowreach <秒> | ik on|off | report | hud | ui");
                 break;
 
             case "status":
@@ -757,7 +749,7 @@ public sealed class Plugin : IDalamudPlugin
                 Print(Feet.Funnel());
                 Print(Feet.Live());
                 Print($"钩子={Feet.Status}｜角色 {Feet.Characters}｜可接管见漏斗｜保持 {Feet.KeptOk}/{Feet.KeptOf}");
-                Print($"低点判定（实验）={(Config.FootIkLowGround ? "开" : "关")}｜下沉上限比例 {Config.FootIkLowWalkShare:0.##}（站/走统一）｜悬空脚吸脚时间 {Config.FootIkLowReachTime:0.##} s");
+                Print($"低点判定（实验）={(Config.FootIkLowGround ? "开" : "关")}｜下沉上限 max(MaxDrop,MaxLift)（固定，无比例开关）｜悬空脚吸脚时间 {Config.FootIkLowReachTime:0.##} s");
                 Print($"精确碰撞网格={(Config.FootIkExactMesh ? "开" : "关（回退射线）")}（/lwlite ik exact on|off）｜实时扫描预览={(Config.FootIkScanPreview ? "开" : "关")}（/lwlite ik scan on|off）");
                 break;
 
@@ -790,7 +782,7 @@ public sealed class Plugin : IDalamudPlugin
                 break;
 
             case "ik low":
-                Print($"低点判定（实验）：{(Config.FootIkLowGround ? "开" : "关")}｜下沉上限比例 {Config.FootIkLowWalkShare:0.##}（站/走统一，1=满 dropCap）｜悬空脚吸脚时间 {Config.FootIkLowReachTime:0.##} s");
+                Print($"低点判定（实验）：{(Config.FootIkLowGround ? "开" : "关")}｜下沉上限 max(MaxDrop,MaxLift)（固定，无比例开关）｜悬空脚吸脚时间 {Config.FootIkLowReachTime:0.##} s");
                 break;
 
             case "ik low on":

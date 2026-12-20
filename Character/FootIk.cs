@@ -277,7 +277,6 @@ internal sealed unsafe partial class FootIk : IDisposable
     internal bool RootSeen;
     /// <summary>实验：低点判定（脚底地面低于根平面时也落脚、并把身体压低跟着沉）。</summary>
     internal bool LowGround;
-    internal float LowWalkShare = 0.75f;
     /// <summary>实验：悬空脚（深低点）被吸到下方地面的时间常数（秒）。</summary>
     internal float LowReachTime = 0.25f;
 
@@ -1736,7 +1735,6 @@ internal sealed unsafe partial class FootIk : IDisposable
         };
         c.Plan.Response = Response;
         c.Plan.LowGround = LowGround;
-        c.Plan.LowWalkShare = LowWalkShare;
         c.Plan.LowReachTime = LowReachTime;
         c.Plan.Update(inp, out var plan);
         c.VisualDrop = c.Plan.Drop;

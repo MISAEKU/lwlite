@@ -44,7 +44,7 @@ internal sealed class FootPlan
     ///   ① 脚趾射线探到的地面比脚后跟**低**很多时（原来只认高点、低处直接无视），脚掌朝低点俯下去（最大 25°）；
     ///   ② 踩实的脚其地面本身低于根平面时，即使两只脚都在低处，也允许身体下压（Drop → DrawOffset.Y）去够
     ///      （原来必须至少一只脚还踩在根平面 ±5 cm 内才沉）；
-    ///   ③ 走路时下压比例放宽到 <see cref="LowWalkShare"/>（原来固定 40%）；
+    ///   ③ 下压上限统一为 max(MaxDrop, MaxLift)（0.8.22.0 起不再有可把下沉关掉的比例开关）；
     ///   ④ 悬空脚：站定时某只脚底下的地面低于根平面（超过 1.5×MaxDrop 的旧弃权线也照做），身体下压额度
     ///      放宽到 MaxLift、这只脚按"低处地面 + 站立踝高"的绝对位置伸腿去够，另一只脚用 +shift 屈膝钉在原地；
     ///      权重不再被原版那对对称 Up 门（表情/蹲姿用）判掉，按 <see cref="LowReachTime"/> 平滑"吸"过去。
@@ -53,8 +53,6 @@ internal sealed class FootPlan
     /// </summary>
     public bool LowGround;
 
-    /// <summary>低点模式下走路时身体下压可用的比例（相对 MaxDrop；0 = 一点不压，1 = 压到腿伸直前的极限）。</summary>
-    public float LowWalkShare = 0.75f;
 
     /// <summary>悬空脚被"吸"到低处地面所需的时间常数（秒）；越大越慢越柔。</summary>
     public float LowReachTime = 0.25f;
@@ -277,10 +275,10 @@ internal sealed class FootPlan
 
         // ══ 躯干下沉（Drop）严格规范 v0.8.21.0 ═════════════════════════════════
         // 仅作用于低点判定模式（LowGround）。关闭低点判定时走下面原来的老公式，保持旧行为不变。
-        var share = LowGround
-            ? Math.Clamp(float.IsFinite(LowWalkShare) ? LowWalkShare : 1f, 0f, 1f)
-            : 1f;
-        var dropCap = LowGround ? MathF.Max(inp.MaxDrop, inp.MaxLift) * share : inp.MaxDrop;
+        // D4 唯一物理上限：低点模式固定 max(MaxDrop, MaxLift)。
+        // 0.8.21 曾把旧配置的 LowWalkShare 乘到这里，而现场配置是 0 → cap=0 →
+        // 整个下沉判定恒关（右腿于是只能一直伸直去够）。现在这个比例彻底不参与下沉。
+        var dropCap = LowGround ? MathF.Max(inp.MaxDrop, inp.MaxLift) : inp.MaxDrop;
         var dropTarget = 0f;
 
         if (!LowGround)
@@ -336,7 +334,7 @@ internal sealed class FootPlan
             // D3 需求脚：有效、已启动、低点滞回 LowHold 为真，且脚底地面本身低于根平面（raise < -3.5 cm，
             //    用不含台阶平滑 X 的 raise 判定，避免下台阶瞬间 X>0 被误当成低点）。
             //    深度 = -(raise - X)（X 为台阶平滑已经扣掉的视觉偏移，避免与 Drop 重复计算）。
-            // D4 统一上限：cap = max(MaxDrop, MaxLift) × LowWalkShare；站立与移动共用同一 cap。
+            // D4 统一上限：cap = max(MaxDrop, MaxLift)；站立与移动共用同一 cap，不受任何比例开关影响。
             // D5 锁定与释放：进入阈值 3.5 cm；保持阈值 1.5 cm；锚点仍在而需求短暂消失保留 0.14 s，
             //    锚点丢失保留 0.08 s。保持期间若需求深度变化（平台切换/移动落点变化）立即按新深度更新，
             //    保证“每一次移动”都精确跟随，同时避免单帧缺失或边沿闪烁。
