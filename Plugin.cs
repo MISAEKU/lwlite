@@ -437,7 +437,7 @@ public sealed class Plugin : IDalamudPlugin
             {
                 Config.FootIkLowWalkShare = Math.Clamp(sh, 0f, 1f);
                 Save();
-                Print($"低点判定·走路下沉比例 = {Config.FootIkLowWalkShare:0.##}（0~1，相对 MaxDrop；旧行为固定 0.4）");
+                Print($"低点判定·下沉上限比例 = {Config.FootIkLowWalkShare:0.##}（0~1，站/走统一，1 = 满 dropCap；旧版走路单独打折已取消）");
             }
             else Print("用法：/lwlite ik lowshare <0~1>");
             return;
@@ -757,7 +757,7 @@ public sealed class Plugin : IDalamudPlugin
                 Print(Feet.Funnel());
                 Print(Feet.Live());
                 Print($"钩子={Feet.Status}｜角色 {Feet.Characters}｜可接管见漏斗｜保持 {Feet.KeptOk}/{Feet.KeptOf}");
-                Print($"低点判定（实验）={(Config.FootIkLowGround ? "开" : "关")}｜走路下沉比例 {Config.FootIkLowWalkShare:0.##}｜悬空脚吸脚时间 {Config.FootIkLowReachTime:0.##} s");
+                Print($"低点判定（实验）={(Config.FootIkLowGround ? "开" : "关")}｜下沉上限比例 {Config.FootIkLowWalkShare:0.##}（站/走统一）｜悬空脚吸脚时间 {Config.FootIkLowReachTime:0.##} s");
                 Print($"精确碰撞网格={(Config.FootIkExactMesh ? "开" : "关（回退射线）")}（/lwlite ik exact on|off）｜实时扫描预览={(Config.FootIkScanPreview ? "开" : "关")}（/lwlite ik scan on|off）");
                 break;
 
@@ -790,7 +790,7 @@ public sealed class Plugin : IDalamudPlugin
                 break;
 
             case "ik low":
-                Print($"低点判定（实验）：{(Config.FootIkLowGround ? "开" : "关")}｜走路下沉比例 {Config.FootIkLowWalkShare:0.##}（相对 MaxDrop；旧行为 0.4）｜悬空脚吸脚时间 {Config.FootIkLowReachTime:0.##} s");
+                Print($"低点判定（实验）：{(Config.FootIkLowGround ? "开" : "关")}｜下沉上限比例 {Config.FootIkLowWalkShare:0.##}（站/走统一，1=满 dropCap）｜悬空脚吸脚时间 {Config.FootIkLowReachTime:0.##} s");
                 break;
 
             case "ik low on":

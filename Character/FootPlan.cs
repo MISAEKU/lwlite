@@ -72,6 +72,14 @@ internal sealed class FootPlan
     public float Drop, DropV;
     public float RootRaw = float.NaN;
 
+    // ── 躯干下沉状态机（严格规范，见 Update 中「躯干下沉严格规范」） ────────────
+    public bool DropActive;
+    public float DropLost;
+    public float DropHold;
+    public float DropDemandRaw;
+    public bool DiagAnchor;
+    public float DiagAnchorRel = float.NaN;
+
     public struct Foot
     {
         public bool Valid;
@@ -89,6 +97,8 @@ internal sealed class FootPlan
         public float SpeedWeight;
         public float Moving;
         public float GRoot;
+        /// <summary>根位置本身命中真实地面（非兜底），可作为下沉锚点。</summary>
+        public bool RootGrounded;
         /// <summary>根节点处"看见"的地面（屏幕深度）；没有就给 NaN。</summary>
         public float GRootSeen;
         public float Roll;
@@ -112,6 +122,8 @@ internal sealed class FootPlan
     public void Reset()
     {
         W = 0f; Drop = 0f; DropV = 0f; RootRaw = float.NaN;
+        DropActive = false; DropLost = 0f; DropHold = 0f; DropDemandRaw = 0f;
+        DiagAnchor = false; DiagAnchorRel = float.NaN;
         for (var f = 0; f < 2; f++)
         {
             Planted[f] = 0f; Follow[f] = 0f; Level[f] = 0f; LevelRaw[f] = 0f;
@@ -188,7 +200,11 @@ internal sealed class FootPlan
             // 悬空/下探姿势的脚踝本来就不在站立高度（Up≠0），直接用偏移会差 Up×腿长 那么多。
             // 补偿量 = -Up×腿长（悬空脚踝偏低 Up<0 → 目标反而要往上抬回平台的踝高）。
             var legW = ft.LegLen > 0.05f && float.IsFinite(ft.LegLen) ? ft.LegLen : 0f;
-            upCorr[f] = low[f] && mv < 0.05f && legW > 0f ? -ft.Up * legW : 0f;
+            // 深低点脚始终做绝对踝高补偿（走动中也一样，否则走着吸不到平台）；
+            // 浅低点脚随 Moving 平滑淡出，去掉原来 mv<0.05 的硬切换。
+            upCorr[f] = low[f] && legW > 0f
+                ? -ft.Up * legW * (deep[f] ? 1f : 1f - LegIk.SmoothStep(0.05f, 0.30f, mv))
+                : 0f;
             var plantedTarget = 0f;
             var followTarget = 0f;
             if (ok[f])
@@ -259,61 +275,127 @@ internal sealed class FootPlan
             else if (Planted[f] <= 0f && Follow[f] <= 0f) Started[f] = false;
         }
 
+        // ══ 躯干下沉（Drop）严格规范 v0.8.21.0 ═════════════════════════════════
+        // 仅作用于低点判定模式（LowGround）。关闭低点判定时走下面原来的老公式，保持旧行为不变。
+        var share = LowGround
+            ? Math.Clamp(float.IsFinite(LowWalkShare) ? LowWalkShare : 1f, 0f, 1f)
+            : 1f;
+        var dropCap = LowGround ? MathF.Max(inp.MaxDrop, inp.MaxLift) * share : inp.MaxDrop;
         var dropTarget = 0f;
-        float minRel = float.PositiveInfinity, maxRel = float.NegativeInfinity;
-        float minRelGround = float.PositiveInfinity;   // 不含台阶平滑量 X：只看"脚底地面相对根地面"
-        var any = false;
-        for (var f = 0; f < 2; f++)
-        {
-            if (!ok[f] || !Started[f]) continue;
-            var rel = Level[f] - inp.GRoot - inp.X;
-            maxRel = MathF.Max(maxRel, rel);
-            if (Planted[f] < 0.5f) continue;
-            minRel = MathF.Min(minRel, rel);
-            minRelGround = MathF.Min(minRelGround, Level[f] - inp.GRoot);
-            any = true;
-        }
 
-        var walkTarget = 0f;
-        // 低点模式：身体下压额度从 MaxDrop 放宽到 MaxLift（≈0.65 腿长）——
-        // 站在围栏/台阶上用一只脚悬空去够下面平台时，身体要能沉到让这条腿够得着的高度；
-        // 留在原平面那只脚的 +shift 补偿（抬踝屈膝）正好以 MaxLift 为上限，两者同一把尺。
-        var dropCap = LowGround ? MathF.Max(inp.MaxDrop, inp.MaxLift) : inp.MaxDrop;
-        if (mv > 0f)
+        if (!LowGround)
         {
-            var anyLeg = false;
+            // ── 原版 Lightwarden Drop（低点判定关） ─────────────────────────────
+            float minRel = float.PositiveInfinity, maxRel = float.NegativeInfinity;
+            float minRelGround = float.PositiveInfinity;
+            var any = false;
             for (var f = 0; f < 2; f++)
             {
-                if (!ok[f] || !Started[f] || Planted[f] < 0.5f) continue;
-                var ft = f == 0 ? inp.L : inp.R;
+                if (!ok[f] || !Started[f]) continue;
                 var rel = Level[f] - inp.GRoot - inp.X;
-                float t;
-                if (ft.LegLen > 0f && float.IsFinite(ft.HipDy + ft.HipDh + ft.LegLen) && ft.HipDh < ft.LegLen)
-                    t = rel - ft.HipDy + MathF.Sqrt(ft.LegLen * ft.LegLen - ft.HipDh * ft.HipDh);
-                else t = rel;
-                walkTarget = anyLeg ? MathF.Min(walkTarget, t) : t;
-                anyLeg = true;
+                maxRel = MathF.Max(maxRel, rel);
+                if (Planted[f] < 0.5f) continue;
+                minRel = MathF.Min(minRel, rel);
+                minRelGround = MathF.Min(minRelGround, Level[f] - inp.GRoot);
+                any = true;
             }
-            var share = LowGround
-                ? Math.Clamp(float.IsFinite(LowWalkShare) ? LowWalkShare : 0.75f, 0f, 1f)
-                : WalkDropShare;
-            // 走路时也用同一把尺 dropCap；以前锁死在 MaxDrop×share，低点模式下走动最多只能沉 0.34 m，
-            // 腿够不到下方平台，看起来就是"走动时低点判定没生效"。
-            walkTarget = Math.Clamp(MathF.Min(0f, walkTarget), -dropCap * share, 0f);
+            var walkTarget = 0f;
+            if (mv > 0f)
+            {
+                var anyLeg = false;
+                for (var f = 0; f < 2; f++)
+                {
+                    if (!ok[f] || !Started[f] || Planted[f] < 0.5f) continue;
+                    var ft = f == 0 ? inp.L : inp.R;
+                    var rel = Level[f] - inp.GRoot - inp.X;
+                    float t;
+                    if (ft.LegLen > 0f && float.IsFinite(ft.HipDy + ft.HipDh + ft.LegLen) && ft.HipDh < ft.LegLen)
+                        t = rel - ft.HipDy + MathF.Sqrt(ft.LegLen * ft.LegLen - ft.HipDh * ft.HipDh);
+                    else t = rel;
+                    walkTarget = anyLeg ? MathF.Min(walkTarget, t) : t;
+                    anyLeg = true;
+                }
+                walkTarget = Math.Clamp(MathF.Min(0f, walkTarget), -inp.MaxDrop * WalkDropShare, 0f);
+            }
+            if (any || mv > 0f)
+            {
+                var reach = any ? Math.Clamp(MathF.Min(0f, minRel), -inp.MaxDrop, 0f) : 0f;
+                var seenUnder = float.IsFinite(inp.GRootSeen) && float.IsFinite(inp.GRoot)
+                    ? Math.Clamp(inp.GRootSeen - inp.GRoot, -SeenUnderMax, 0f) : 0f;
+                var standGate = any && maxRel - seenUnder > -0.05f;
+                dropTarget = ((standGate ? reach : 0f) * (1f - mv) + walkTarget * mv) * W;
+            }
         }
-        if (any || mv > 0f)
+        else
         {
-            var reach = any ? Math.Clamp(MathF.Min(0f, minRel), -dropCap, 0f) : 0f;
-            var seenUnder = float.IsFinite(inp.GRootSeen) && float.IsFinite(inp.GRoot)
-                ? Math.Clamp(inp.GRootSeen - inp.GRoot, -SeenUnderMax, 0f) : 0f;
-            // 原版：至少一只脚还踩在根平面附近才肯把身体往下沉（maxRel - seenUnder > -5 cm）。
-            // 低点模式额外允许：有踩实的脚其**地面本身**低于根地面（minRelGround < 0）就沉。
-            // 注意不能把 X 去掉来算 reach —— 下台阶那一下 Position.Y 已经落到位、只是台阶平滑暂时把画面
-            // 拉高（X>0），此时地面相对根地面并不低（minRelGround≈0），不能让 Drop 与 X 叠成双重下压；
-            // 而踩上台阶的瞬间（X<0，后脚地面暂时更低）reach 用 rel（含 X）正好为 0，也不会多沉。
-            var standGate = any && (maxRel - seenUnder > -0.05f || (LowGround && minRelGround < -0.005f));
-            dropTarget = ((standGate ? reach : 0f) * (1f - mv) + walkTarget * mv) * W;
+            // D1 几何唯一依据：下沉需求只由「脚底支撑面相对根平面的真实高差」决定，
+            //    不引用 Moving / SpeedWeight / Foot.Speed / Foot.Up / Planted / Follow。
+            //    站立与移动走完全相同的公式，所以任何移动、步频、摆腿都不会把下沉需求清零。
+            // D2 锚点：至少有一只有效脚仍贴在根平面（raise > -0.08）或根位置本身命中真实平面；
+            //    两只脚都离开根平面（真正走离/掉落）时不允许靠低点把身体硬拽下去。
+            // D3 需求脚：有效、已启动、低点滞回 LowHold 为真，且脚底地面本身低于根平面（raise < -3.5 cm，
+            //    用不含台阶平滑 X 的 raise 判定，避免下台阶瞬间 X>0 被误当成低点）。
+            //    深度 = -(raise - X)（X 为台阶平滑已经扣掉的视觉偏移，避免与 Drop 重复计算）。
+            // D4 统一上限：cap = max(MaxDrop, MaxLift) × LowWalkShare；站立与移动共用同一 cap。
+            // D5 锁定与释放：进入阈值 3.5 cm；保持阈值 1.5 cm；锚点仍在而需求短暂消失保留 0.14 s，
+            //    锚点丢失保留 0.08 s。保持期间若需求深度变化（平台切换/移动落点变化）立即按新深度更新，
+            //    保证“每一次移动”都精确跟随，同时避免单帧缺失或边沿闪烁。
+            var maxRaise = float.NegativeInfinity;
+            var demandRel = 0f;
+            var hasDemand = false;
+            for (var f = 0; f < 2; f++)
+            {
+                if (!ok[f] || !Started[f]) continue;
+                if (raise[f] > maxRaise) maxRaise = raise[f];
+                if (!low[f]) continue;
+                var raisedBelow = raise[f] < -0.035f;   // 地面本身更低，排除 X 造成的假需求
+                var rel = raise[f] - inp.X;             // 含台阶平滑补偿后的实际还差多少
+                if (raisedBelow && rel < -0.015f && (!hasDemand || rel < demandRel))
+                {
+                    demandRel = rel;
+                    hasDemand = true;
+                }
+            }
+
+            var anchor = inp.RootGrounded || (float.IsFinite(maxRaise) && maxRaise > -0.08f);
+            var rawDepth = hasDemand ? MathF.Min(-demandRel, dropCap) : 0f;
+            DiagAnchor = anchor;
+            DiagAnchorRel = maxRaise;
+            DropDemandRaw = rawDepth;
+
+            if (!inp.Eligible || dropCap <= 1e-5f)
+            {
+                DropActive = false;
+                DropHold = 0f;
+                DropLost = 0f;
+            }
+            else if (DropActive)
+            {
+                if (anchor && rawDepth > 0.015f)
+                {
+                    DropHold = rawDepth;   // 逐帧精确跟随移动中的落点变化
+                    DropLost = 0f;
+                }
+                else
+                {
+                    DropLost += dt;
+                    if (DropLost >= (anchor ? 0.14f : 0.08f))
+                    {
+                        DropActive = false;
+                        DropHold = 0f;
+                        DropLost = 0f;
+                    }
+                }
+            }
+            else if (anchor && rawDepth > 0.035f)
+            {
+                DropActive = true;
+                DropHold = rawDepth;
+                DropLost = 0f;
+            }
+            dropTarget = DropActive ? -MathF.Min(DropHold, dropCap) * W : 0f;
         }
+
         LegIk.Spring(ref Drop, ref DropV, dropTarget, 4.74f * rk / DropSettle, dt);
         Drop = Math.Clamp(Drop, -dropCap, 0f);
         if (Drop > -1e-4f && MathF.Abs(DropV) < 1e-3f && dropTarget == 0f) { Drop = 0f; DropV = 0f; }
@@ -348,5 +430,16 @@ internal sealed class FootPlan
             if (f == 0) { o.ShiftL = shift; o.PitchL = p; o.SideL = r; o.WeightL = w; }
             else { o.ShiftR = shift; o.PitchR = p; o.SideR = r; o.WeightR = w; }
         }
+    }
+
+    /// <summary>诊断：把下沉规范的状态压成一行，证明判定为什么开/关。</summary>
+    public string DropNote()
+    {
+        static string Mm(float v) => float.IsFinite(v) ? (v * 1000f).ToString("0") : "无";
+        return $"活动={(DropActive ? "是" : "否")}"
+               + "｜锚点=" + (DiagAnchor ? "有" : "无") + "(最大raise " + Mm(DiagAnchorRel) + " mm)"
+               + "｜需求深度 " + Mm(DropDemandRaw) + " mm"
+               + "｜保持 " + Mm(DropHold) + " mm"
+               + "｜丢失计时 " + DropLost.ToString("0.00") + " s";
     }
 }

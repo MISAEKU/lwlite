@@ -141,7 +141,7 @@ public sealed class MainWindow : Window
             ImGui.TextDisabled("脚趾探到更低的地面时脚掌朝低点俯下去（最大 25°）；脚底地面低于根平面时也把身体压低去够。");
 
             ImGui.SetNextItemWidth(240);
-            if (ImGui.SliderFloat("走路下沉比例##iklowshare", ref cfg.FootIkLowWalkShare, 0f, 1f, "%.2f"))
+            if (ImGui.SliderFloat("低点下沉上限比例（站/走统一）##iklowshare", ref cfg.FootIkLowWalkShare, 0f, 1f, "%.2f"))
                 plugin.Save();
             ImGui.TextDisabled("低点模式走路时下压可用的比例（相对 MaxDrop）。原版固定 0.4。");
 

@@ -106,8 +106,12 @@ public sealed class Configuration : Dalamud.Configuration.IPluginConfiguration
     /// </summary>
     public bool FootIkLowGround = true;
 
-    /// <summary>低点模式走路时身体下压可用的比例（相对 MaxDrop）。原版固定 0.4；0 = 压得最少，1 = 压到腿伸直前的极限。</summary>
-    public float FootIkLowWalkShare = 0.75f;
+    /// <summary>
+    /// 低点模式下身体下沉的统一上限比例（站立与移动共用同一把尺，0~1）。
+    /// 1 = 可用满 dropCap = max(MaxDrop, MaxLift)；0.8.21.0 起不再对"走路"单独打折，
+    /// 因为那会让下沉判定一移动就丢失。
+    /// </summary>
+    public float FootIkLowWalkShare = 1f;
 
     /// <summary>
     /// 低点模式：站立时低处脚（含悬空脚）被"吸"到下方地面的时间常数（秒，0.05~1.5）。

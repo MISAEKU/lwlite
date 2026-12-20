@@ -231,6 +231,7 @@ internal sealed unsafe partial class FootIk : IDisposable
     public float LastShiftR { get; private set; }
     public float LastDrop { get; private set; }
     public float LastDropTarget { get; private set; }
+    public string LastDropSpec { get; private set; } = "未运行";
     public float LastDrawOffset { get; private set; } = float.NaN;
     public float LastOffsetBase { get; private set; } = float.NaN;
     public float LastOffsetWritten { get; private set; } = float.NaN;
@@ -1634,6 +1635,7 @@ internal sealed unsafe partial class FootIk : IDisposable
                     : "False（回退射线）")
                + "｜精确脚 左" + (LastExactUsed ? (LastExactFootL ? $"精确({LastExactHitsL}点)" : "回退射线") : "未用")
                + " 右" + (LastExactUsed ? (LastExactFootR ? $"精确({LastExactHitsR}点)" : "回退射线") : "未用")
+               + "\n下沉规范 " + LastDropSpec
                + "\n射线 " + LastRayInfo
                + (DebugLift != 0f ? "｜【模拟】左脚地面 +" + M(DebugLift, 1000f) + " mm" : "");
     }
@@ -1721,6 +1723,7 @@ internal sealed unsafe partial class FootIk : IDisposable
             SpeedWeight = c.SpeedWeight,
             Moving = mv,
             GRoot = c.RootGround,
+            RootGrounded = !c.RootFallback,
             GRootSeen = RootSeen ? c.GroundSeen : float.NaN,
             Roll = RollStrength,
             X = c.Steps?.X ?? 0f,
@@ -1745,6 +1748,7 @@ internal sealed unsafe partial class FootIk : IDisposable
             LastShiftR = plan.ShiftR;
             LastDrop = c.Plan.Drop;
             LastDropTarget = plan.DropTarget;
+            LastDropSpec = c.Plan.DropNote();
             LastW = c.Plan.W;
             LastDrawOffset = o->DrawOffset.Y;
             LastStepHookReady = c.Steps != null;
