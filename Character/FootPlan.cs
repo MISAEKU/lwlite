@@ -87,6 +87,9 @@ internal sealed class FootPlan
         public float Speed;
         public float HipDy, HipDh, LegLen;
         public float Side;
+        /// <summary>这只脚的地面来自真实碰撞网格的同一支撑面（GHeel/GToe 是同一平面的外推）。
+        /// 此时不能再把"脚尖比脚跟低"当成跨平台深低点接管，否则陡坡/楼梯上会把整个人往下拽。</summary>
+        public bool Exact;
     }
 
     public struct Input
@@ -132,7 +135,8 @@ internal sealed class FootPlan
     }
 
     /// <summary>一只脚相对根节点地面要抬多少、要俯仰多少。</summary>
-    public static void Ground(in Foot f, float gRoot, out float raise, out float pitch, bool lowGround = false, float lowDropMin = 0.35f)
+    public static void Ground(in Foot f, float gRoot, out float raise, out float pitch, bool lowGround = false, float lowDropMin = 0.35f,
+                              bool allowToeTakeover = true)
     {
         raise = f.GHeel - gRoot;
         pitch = 0f;
@@ -149,7 +153,7 @@ internal sealed class FootPlan
             // 这时把**整个脚**的落点交给脚趾的低点（与上行台阶"用趾高点"完全对称），
             // 不再只做 25° 点脚尖 —— 否则脚跟射线一直命中围栏沿，脚永远只在原地小幅俯仰。
             // 只对深落差（超过 lowDropMin，约 MaxDrop）启用，普通楼梯边沿仍保持脚跟支撑。
-            if (heelNearPlane && toeBelow < -lowDropMin)
+            if (allowToeTakeover && heelNearPlane && toeBelow < -lowDropMin)
             {
                 raise = toeBelow;
                 pitch = 0f;
@@ -183,7 +187,7 @@ internal sealed class FootPlan
             var ft = f == 0 ? inp.L : inp.R;
             ok[f] = ft.Valid && inp.Eligible && float.IsFinite(ft.GHeel) && float.IsFinite(inp.GRoot);
             raise[f] = 0f; pitch[f] = 0f;
-            if (ok[f]) Ground(ft, inp.GRoot, out raise[f], out pitch[f], LowGround, inp.MaxDrop);
+            if (ok[f]) Ground(ft, inp.GRoot, out raise[f], out pitch[f], LowGround, inp.MaxDrop, !ft.Exact);
             // 低点 / 深低点带滞回：进入阈值 -5 cm / -1.5×MaxDrop，退出阈值 -2 cm / -1.15×MaxDrop。
             // 没有这个死区，脚在台阶/平台边沿轻微起伏时 deep 会逐帧翻转，Drop 目标就在 0 与最低点之间抽。
             var wasLow = LowHold[f];
@@ -232,6 +236,13 @@ internal sealed class FootPlan
                                * (1f - LegIk.SmoothStep(0.25f, 0.4f, MathF.Abs(ft.Up)));
                     plantedTarget = stand + (walk - stand) * mv;
                     followTarget = stand + (1f - stand) * mv;
+                }
+                // 低点模式下身体已经下沉、脚又没有在平移（站立 / 原地转身）时，两只脚都必须钉死在自己的平台上。
+                // 原版 Up 门会在转身动画抬脚（Up>0.1）时把高台那只脚的权重清零，脚就脱离平台、被已下沉的身体带进地里。
+                if (LowGround && mv < 0.15f && (DropActive || Drop < -0.02f))
+                {
+                    plantedTarget = 1f;
+                    followTarget = 1f;
                 }
                 // 原版的"太深就放弃接管"对 deep 脚改为由它自己伸腿去够（落点由 LegIk 夹到可达范围）
                 var rel = (Started[f] ? Level[f] - inp.GRoot : raise[f]) - inp.X;

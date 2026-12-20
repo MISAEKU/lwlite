@@ -176,6 +176,10 @@ internal sealed unsafe class StepSmoother : IDisposable
         }
 
         s.TakeBase(o->DrawOffset.Y, frame);
+        // 起跳/腾空（Grounded=false）时：台阶平滑量立刻归零，IK 下压也不叠加，
+        // 否则上台阶留下的 X 或低点下沉的 Extra 会把视觉高度往下拽，看起来就是"跳不起来"。
+        var grounded = Grounded(o);
+        if (!grounded) s.Drop();
         switch (s.Look(x, y, z, frameDt, maxStep, frame, out var dy))
         {
             case StepState.Change.Jump:
@@ -186,7 +190,7 @@ internal sealed unsafe class StepSmoother : IDisposable
                 break;
             case StepState.Change.Candidate:
                 if (s.GameCancels(dy, frame)) break;
-                if (smooth && (smoothOthers || o == player) && Grounded(o))
+                if (smooth && (smoothOthers || o == player) && grounded)
                 {
                     s.Step(dy, clock, frame, maxStep);
                     StepsTaken++;
@@ -197,7 +201,7 @@ internal sealed unsafe class StepSmoother : IDisposable
         s.Remember(x, y, z);
         var w = s.ToWrite();
         if (w.HasValue) o->DrawOffset.Y = w.Value;
-        var extra = ExtraFor(o);
+        var extra = grounded ? ExtraFor(o) : 0f;
         if (extra != 0f && float.IsFinite(o->DrawOffset.Y)) o->DrawOffset.Y += extra;
         LastExtra = extra;
         LastSubmittedY = o->DrawOffset.Y;
@@ -207,7 +211,7 @@ internal sealed unsafe class StepSmoother : IDisposable
     {
         var w = s.ToWrite();
         if (!w.HasValue) return;
-        var extra = ExtraFor(o);
+        var extra = Grounded(o) ? ExtraFor(o) : 0f;
         o->DrawOffset.Y = w.Value + extra;
         hook!.Original(o);
         LastExtra = extra;

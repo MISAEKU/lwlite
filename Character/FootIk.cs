@@ -249,6 +249,7 @@ internal sealed unsafe partial class FootIk : IDisposable
     public float LastPosY { get; private set; } = float.NaN;
     public string LastMode { get; private set; } = "无";
     public bool LastJumping { get; private set; }
+    public bool LastAirborne { get; private set; }
     public bool LastEligible { get; private set; }
     public bool LastHaveRays { get; private set; }
     public bool LastRootFallback { get; private set; }
@@ -320,11 +321,18 @@ internal sealed unsafe partial class FootIk : IDisposable
     private double groundMeshMs;
     private long groundMeshSeq;
 
-    // 脚底足迹：沿踝→趾方向 4 站 × 横向 3 点 = 每脚 12 采样
+    // 脚底足迹：沿踝→趾方向 4 站 × 横向 3 点 = 每脚 12 采样（等权，每点 = 1/12 ≈ 8.3% 接地面积）
     private const int FootSamples = 12;
     private static readonly float[] SampleT = { -0.25f, 0.20f, 0.65f, 1.05f };
     private static readonly float[] SampleL = { -1f, 0f, 1f };
     private const float FootHalfWidth = 0.045f;
+    // 平台切换按"接地面积百分比"：
+    //   进入另一平台：该平台至少占 40%（5/12 = 41.7%，4/12 = 33.3% 不够）；
+    //   放弃当前平台：当前平台少于 20%（2/12 = 16.7% 放弃，3/12 = 25% 仍保留）。
+    private const float FootEnterShare = 0.40f;
+    private const float FootReleaseShare = 0.20f;
+    private const int FootEnterCount = (int)(FootSamples * FootEnterShare) + 1;     // 5/12 = 41.7%
+    private const int FootReleaseCount = (int)(FootSamples * FootReleaseShare) + 1; // 3/12 = 25%；少于 3（2/12=16.7%）即放弃
 
     private sealed class BoneMap
     {
@@ -363,7 +371,12 @@ internal sealed unsafe partial class FootIk : IDisposable
         public readonly Vector3[] ExactToe = new Vector3[2];
         public readonly float[] ExactHoldY = { float.NaN, float.NaN };
         public readonly long[] ExactHoldFrame = { -100, -100 };
+        public readonly float[] ExactShare = { 0f, 0f };
         public int SupportPinHeld = -1;
+        // 跳跃/腾空状态：向上连续抬升或游戏标记 Jumping/InFlight 时立刻置位，落地且高度回稳后才复位。
+        public bool Airborne;
+        public int UpFrames;
+        public int AirDownFrames;
 
         /// <summary>根底下"真正的地面"的第二意见（两只脚打到的地面里最低的那个）；原版这里是屏幕深度。</summary>
         public float GroundSeen = float.NaN;
@@ -829,6 +842,7 @@ internal sealed unsafe partial class FootIk : IDisposable
     {
         var pos = N(o->Position);
         if (!float.IsFinite(pos.X + pos.Y + pos.Z)) { c.Eligible = false; c.HaveRays = false; return; }
+        var yUp = c.HavePos ? pos.Y - c.LastPos.Y : 0f;
 
         if (c.HavePos)
         {
@@ -838,6 +852,9 @@ internal sealed unsafe partial class FootIk : IDisposable
             if (dist > 4f || MathF.Abs(pos.Y - c.LastPos.Y) > 1.5f)
             {
                 c.Plan.Reset();
+                c.Airborne = false; c.UpFrames = 0; c.AirDownFrames = 0;
+                c.ExactHoldY[0] = c.ExactHoldY[1] = float.NaN;
+                c.ExactHoldFrame[0] = c.ExactHoldFrame[1] = -100;
                 c.Speed = 0f; c.Vel = default; c.Grad = default; c.HavePrevAt = false;
             }
             else
@@ -867,8 +884,22 @@ internal sealed unsafe partial class FootIk : IDisposable
         var m = ch->Mode;
         var emote = emotesOn && (m == CharacterModes.EmoteLoop || m == CharacterModes.InPositionLoop || m == CharacterModes.Performance);
         var jumping = ch->IsJumping();
+        // 腾空判定：游戏的 Jumping/InFlight 标记之外，再补一条"连续两帧向上抬升"。
+        // 上台阶只跳一帧就被下一帧的持平打断，不会误判；真正起跳会持续上升多帧。
+        // 一旦判为腾空：本帧立刻暂停 IK 并把视觉下压清零（不能等弹簧慢慢衰减，否则跳跃被按在地上）。
+        c.UpFrames = yUp > 0.025f ? c.UpFrames + 1 : 0;
+        if (jumping || (o == player && playerAloft) || c.UpFrames >= 2)
+        {
+            c.Airborne = true;
+            c.AirDownFrames = 0;
+        }
+        else if (c.Airborne)
+        {
+            c.AirDownFrames = yUp <= 0.015f ? c.AirDownFrames + 1 : 0;
+        }
+        var airborne = c.Airborne;
         var eligible = (m == CharacterModes.Normal || m == CharacterModes.Carrying || m == CharacterModes.AnimLock || emote)
-                       && !jumping && !(o == player && playerAloft);
+                       && !jumping && !airborne && !(o == player && playerAloft);
 
         c.HaveRays = false;
         if (!TryPose(o, out var skel, out var pose, out var map, out _)) { c.Eligible = false; return; }
@@ -878,7 +909,8 @@ internal sealed unsafe partial class FootIk : IDisposable
         var up = Vector3.Transform(Vector3.UnitY, N(t.Rotation));
         if (!(up.Y > 0.995f) || !(t.Scale.Y > 0.05f && t.Scale.Y < 20f)) eligible = false;
         if (eligible && emote && !Standing(pose, map!)) eligible = false;
-        if (!eligible && c.Plan.W <= 0f) { c.Eligible = false; return; }
+        // 腾空/起跳帧仍走完射线与诊断更新，但不参与 IK 和下沉。
+        if (!eligible && c.Plan.W <= 0f && !airborne) { c.Eligible = false; return; }
 
         var model = pose->ModelPose.Data;
         Span<Vector3> at = stackalloc Vector3[5];
@@ -992,7 +1024,8 @@ internal sealed unsafe partial class FootIk : IDisposable
                 var okF = QueryExactFoot(c, f, at[1 + f * 2], at[2 + f * 2], pos.Y, fallbackFwd,
                                          out var heel, out var toe, out var nrm, out var hits);
                 c.ExactFootOk[f] = okF;
-                c.ExactHits[f] = hits;
+                c.ExactHits[f] = okF ? hits : 0;
+                c.ExactShare[f] = okF ? hits / (float)FootSamples : 0f;
                 if (okF)
                 {
                     c.Ground[1 + f * 2] = heel;
@@ -1000,6 +1033,13 @@ internal sealed unsafe partial class FootIk : IDisposable
                     c.Normal[1 + f * 2] = nrm;
                     c.ExactHeel[f] = new Vector3(at[1 + f * 2].X, heel, at[1 + f * 2].Z);
                     c.ExactToe[f] = new Vector3(at[2 + f * 2].X, toe, at[2 + f * 2].Z);
+                }
+                else
+                {
+                    // 精确足迹一个采样都没命中：不能沿用上一帧的平台高度（那会把脚钉在已离开的平台上）。
+                    c.Ground[1 + f * 2] = float.NaN;
+                    c.Ground[2 + f * 2] = float.NaN;
+                    c.ExactShare[f] = 0f;
                 }
             }
             lowest = float.PositiveInfinity;
@@ -1023,10 +1063,12 @@ internal sealed unsafe partial class FootIk : IDisposable
         // 单脚站高台：两根脚射线/足迹都探到下方平台时，较高的那只其实是支撑脚。
         // 走动时也保留保护（不再被 Moving<0.05 关掉）；用滞回避免两只脚高度接近时来回切换。
         // 只改规划输入，不改游戏 Position，也不改诊断里的原始射线读数。
-        if (c.RootFallback && LowGround)
+        // 仅在回退射线的旧模式下保留；精确网格模式下脚底 4×3 足迹本身就能分辨两个平台，
+        // 再强行把某只脚"钉"回 rootGround 会在楼梯/平台交界处凭空造出 25 cm 以上的高差，把人和脚一起拽进地里。
+        if (c.RootFallback && LowGround && !c.ExactUsed && !airborne)
         {
-            var lh = c.ExactUsed ? c.Ground[1] : (c.RayDone[1] && c.RayMisses[1] < 10 ? c.Ground[1] : float.NaN);
-            var rh = c.ExactUsed ? c.Ground[3] : (c.RayDone[3] && c.RayMisses[3] < 10 ? c.Ground[3] : float.NaN);
+            var lh = c.RayDone[1] && c.RayMisses[1] < 10 ? c.Ground[1] : float.NaN;
+            var rh = c.RayDone[3] && c.RayMisses[3] < 10 ? c.Ground[3] : float.NaN;
             if (float.IsFinite(lh) && float.IsFinite(rh) && lh < c.RootGround - 0.25f && rh < c.RootGround - 0.25f)
             {
                 var pick = lh >= rh ? 0 : 1;
@@ -1043,10 +1085,28 @@ internal sealed unsafe partial class FootIk : IDisposable
         }
         else c.SupportPinHeld = -1;
 
+        // 落地复位：不再 Jumping/Aloft、连续两帧没有向上抬升、且根地面重新回到逻辑位置 12 cm 内。
+        if (c.Airborne && !jumping && !(o == player && playerAloft) && c.UpFrames == 0 && c.AirDownFrames >= 2
+            && float.IsFinite(c.RootGround) && MathF.Abs(c.RootGround - pos.Y) <= 0.12f)
+        {
+            c.Airborne = false;
+            c.AirDownFrames = 0;
+            airborne = false;
+        }
+        if (airborne) eligible = false;
+
         if (!float.IsFinite(c.RootGround) || MathF.Abs(c.RootGround - pos.Y) > 0.25f) eligible = false;
         c.HaveRays = float.IsFinite(c.RootGround);
         c.Eligible = eligible;
         if (eligible) EligibleSeen++;
+
+        // 空中：立即清空规划状态与视觉下压，让 StepSmoother 的 Extra 当帧归零。
+        if (airborne)
+        {
+            c.Plan.Reset();
+            c.VisualDrop = 0f;
+            if (c.Steps != null) c.Steps.IkDrop = 0f;
+        }
 
         // 诊断固定盯本地玩家：others 开启时，字典最后一个 NPC 会把全局 Last* 覆盖掉，
         // 用户看到的就不是自己。这里在 Prepare 更新，即使本帧没进 Solve 也能看到闸门状态。
@@ -1061,7 +1121,15 @@ internal sealed unsafe partial class FootIk : IDisposable
             LastPosY = pos.Y;
             LastMode = m.ToString();
             LastJumping = jumping;
+            LastAirborne = airborne;
             LastEligible = eligible;
+            if (airborne)
+            {
+                LastDropSpec = "空中：IK 与下沉已暂停（落地后恢复）";
+                LastShiftL = LastShiftR = 0f;
+                LastDrop = LastDropTarget = 0f;
+                LastW = 0f;
+            }
             LastHaveRays = c.HaveRays;
             LastRootFallback = c.RootFallback;
             LastSupportPinned = c.SupportPinned;
@@ -1181,11 +1249,16 @@ internal sealed unsafe partial class FootIk : IDisposable
     }
 
     /// <summary>
-    /// 用脚底足迹（沿踝→趾 4 站 × 横向 3 点）在真实碰撞三角形上求这只脚的支撑面：
-    ///   - 12 个竖直采样命中三角形 → 按高度连续性聚成不同表面；
-    ///   - 选择支撑表面时带滞回：已支撑的面只要还有采样命中就保持（脚在平台边沿不会提前掉下去），
-    ///     只有更高的面占到 ≥4 个采样才切上去；初次选择取采样数 ≥2 的最高面；
-    ///   - 用该面三角形法线 + 采样质心拟合平面，在踝/趾位置精确求 GHeel / GToe（斜坡俯仰准确，空洞处可外推）。
+    /// 用脚底足迹（沿踝→趾 4 站 × 横向 3 点 = 12 等份，每份约 8.3%）在真实碰撞三角形上求这只脚的支撑面：
+    ///   - 只有落在同一平面上的采样才归为同一平台：同三角形，或法线点积 ≥ 0.97（夹角约 14° 内）且采样点到对方平面的距离 ≤ 3.5 cm；
+    ///     不再按"高度差"跨距离并面 —— 旧算法会把两层台阶并成一个倾斜假平面，在踝/趾外推出比两个平台都低的高度，
+    ///     人一站上去、一移动/转身足迹跨过两层，就会连人带脚下沉到两层平台以下；
+    ///   - 支撑平台按接地面积百分比滞回：
+    ///       · 进入另一平台：该平台接触 ≥ 40%（5/12 = 41.7%，4/12 = 33.3% 不够），且接触份额大于当前平台（并列取更高的平台）；
+    ///       · 放弃当前平台：当前平台接触 < 20%（2/12 = 16.7% 放弃；3/12 = 25% 仍保留），改取接触最多的其他平台；
+    ///       · 初次接触（无历史）：取接触最多的平台（并列取更高），1~2 个孤立采样不会把整只脚带到低处；
+    ///   - 用选中平台的三角形法线与采样质心拟合平面，在踝/趾位置求 GHeel / GToe（斜坡俯仰准确，边沿处可小幅外推，
+    ///     外推高度限制在质心 ±0.25 m，杜绝把脚甩到平台以下）。
     /// </summary>
     private bool QueryExactFoot(Chara c, int f, Vector3 ankle, Vector3 toe, float posY, Vector3 fallbackFwd,
                                 out float heelY, out float toeY, out Vector3 normal, out int hits)
@@ -1218,6 +1291,7 @@ internal sealed unsafe partial class FootIk : IDisposable
         Span<float> sY = stackalloc float[FootSamples];
         Span<Vector3> sN = stackalloc Vector3[FootSamples];
         Span<bool> sOk = stackalloc bool[FootSamples];
+        Span<int> sTri = stackalloc int[FootSamples];
         Span<int> parent = stackalloc int[FootSamples];
         var baseIdx = f * FootSamples;
         for (var k = 0; k < FootSamples; k++)
@@ -1231,26 +1305,37 @@ internal sealed unsafe partial class FootIk : IDisposable
             sX[k] = px;
             sZ[k] = pz;
             parent[k] = k;
-            var hit = GroundMesh.CastDown(tris, px, pz, top, bottom, out var y, out var nrm, out _);
+            sTri[k] = -1;
+            var hit = GroundMesh.CastDown(tris, px, pz, top, bottom, out var y, out var nrm, out var tri);
             sOk[k] = hit;
             sY[k] = hit ? y : float.NaN;
-            sN[k] = nrm;
+            if (hit && float.IsFinite(nrm.X + nrm.Y + nrm.Z) && nrm.Y > 0.3f) sN[k] = nrm;
+            else sN[k] = Vector3.UnitY;
+            if (hit) sTri[k] = tri;
             c.ExactSamples[baseIdx + k] = new Vector3(px, hit ? y : bottom, pz);
             c.ExactSampleValid[baseIdx + k] = hit;
             c.ExactSamplePicked[baseIdx + k] = false;
         }
 
-        // 高度连续性聚类：相邻采样间允许最多约 45° 坡度，台阶突变不会并到同一个面。
+        // 同一平台才合并：同三角形，或法线几乎平行且采样点到对方平面的距离 ≤ 3.5 cm。
+        // 不同台阶/不同平台的法线/平面不满足这个条件，不会再把两层并成一个倾斜假平面。
         for (var i = 0; i < FootSamples; i++)
         {
             if (!sOk[i]) continue;
             for (var j = i + 1; j < FootSamples; j++)
             {
                 if (!sOk[j]) continue;
-                var ddx = sX[i] - sX[j];
-                var ddz = sZ[i] - sZ[j];
-                var dh = MathF.Sqrt(ddx * ddx + ddz * ddz);
-                if (MathF.Abs(sY[i] - sY[j]) > 0.035f + 0.9f * dh) continue;
+                var same = sTri[i] == sTri[j];
+                if (!same)
+                {
+                    var n = sN[i];
+                    var ddx = sX[i] - sX[j];
+                    var ddy = sY[i] - sY[j];
+                    var ddz = sZ[i] - sZ[j];
+                    same = Vector3.Dot(n, sN[j]) >= 0.97f
+                           && MathF.Abs(n.X * ddx + n.Y * ddy + n.Z * ddz) <= 0.035f;
+                }
+                if (!same) continue;
                 var ri = FindRoot(parent, i);
                 var rj = FindRoot(parent, j);
                 if (ri != rj) parent[rj] = ri;
@@ -1295,8 +1380,10 @@ internal sealed unsafe partial class FootIk : IDisposable
             c.ExactHoldY[f] = float.NaN;
             c.ExactHoldFrame[f] = -100;
             c.ExactCount[f] = 0;
+            c.ExactShare[f] = 0f;
             return false;
         }
+        // 按平均高度从高到低排序（order[0] = 最高的平台）
         for (var i = 0; i < nc; i++) order[i] = i;
         for (var i = 0; i < nc; i++)
         for (var j = i + 1; j < nc; j++)
@@ -1306,12 +1393,11 @@ internal sealed unsafe partial class FootIk : IDisposable
             if (yj > yi) { var t = order[i]; order[i] = order[j]; order[j] = t; }
         }
 
-        var highest = order[0];
         var prevFresh = c.ExactHoldFrame[f] >= frame - 6 && float.IsFinite(c.ExactHoldY[f]);
         var prev = -1;
         if (prevFresh)
         {
-            var bestD = 0.14f;
+            var bestD = 0.12f;
             for (var k = 0; k < nc; k++)
             {
                 var ci = order[k];
@@ -1320,23 +1406,56 @@ internal sealed unsafe partial class FootIk : IDisposable
                 if (d < bestD) { bestD = d; prev = ci; }
             }
         }
+
         int pick;
         if (prev >= 0)
         {
-            var prevMean = cSumY[prev] / cCount[prev];
-            var hiMean = cSumY[highest] / cCount[highest];
-            if (highest == prev) pick = prev;
-            else if (cCount[highest] >= 4 && hiMean > prevMean + 0.08f) pick = highest;
-            else pick = prev;
+            if (cCount[prev] >= FootReleaseCount)
+            {
+                // 当前平台仍占 ≥ 25%（未低于 20% 的放弃线）：保持；
+                // 只有当另一平台接触 ≥ 40% 且份额超过当前平台时才切过去（并列时取更高的平台）。
+                var best = -1;
+                var prevMean = cSumY[prev] / cCount[prev];
+                for (var k = 0; k < nc; k++)
+                {
+                    var ci = order[k];
+                    if (ci == prev || cCount[ci] < FootEnterCount) continue;
+                    var ciMean = cSumY[ci] / cCount[ci];
+                    if (cCount[ci] < cCount[prev]) continue;
+                    if (cCount[ci] == cCount[prev] && ciMean <= prevMean + 0.03f) continue;
+                    if (best < 0 || cCount[ci] > cCount[best]
+                        || (cCount[ci] == cCount[best] && ciMean > cSumY[best] / cCount[best]))
+                        best = ci;
+                }
+                pick = best >= 0 ? best : prev;
+            }
+            else
+            {
+                // 当前平台接触面积 < 20%（<=2/12）：放弃，改接接触最多的其他平台；没有别的平台就暂时保留。
+                var best = -1;
+                for (var k = 0; k < nc; k++)
+                {
+                    var ci = order[k];
+                    if (ci == prev) continue;
+                    if (best < 0 || cCount[ci] > cCount[best]
+                        || (cCount[ci] == cCount[best] && cSumY[ci] / cCount[ci] > cSumY[best] / cCount[best]))
+                        best = ci;
+                }
+                pick = best >= 0 ? best : prev;
+            }
         }
         else
         {
-            pick = highest;
+            // 无历史：取接触最多的平台（并列取更高），不单独偏爱最高平台的 1~2 个采样。
+            var best = -1;
             for (var k = 0; k < nc; k++)
             {
                 var ci = order[k];
-                if (cCount[ci] >= 2) { pick = ci; break; }
+                if (best < 0 || cCount[ci] > cCount[best]
+                    || (cCount[ci] == cCount[best] && cSumY[ci] / cCount[ci] > cSumY[best] / cCount[best]))
+                    best = ci;
             }
+            pick = best;
         }
 
         var cnt = cCount[pick];
@@ -1358,7 +1477,7 @@ internal sealed unsafe partial class FootIk : IDisposable
         float PlaneY(float x, float z)
         {
             var y = planeCy - (nn.X * (x - planeCx) + nn.Z * (z - planeCz)) / nn.Y;
-            return Math.Clamp(y, planeCy - 0.45f, planeCy + 0.45f);
+            return Math.Clamp(y, planeCy - 0.25f, planeCy + 0.25f);
         }
         heelY = PlaneY(ankle.X, ankle.Z);
         toeY = PlaneY(toe.X, toe.Z);
@@ -1368,6 +1487,7 @@ internal sealed unsafe partial class FootIk : IDisposable
         c.ExactHoldY[f] = planeCy;
         c.ExactHoldFrame[f] = frame;
         c.ExactCount[f] = cnt;
+        c.ExactShare[f] = cnt / (float)FootSamples;
         return true;
     }
 
@@ -1616,7 +1736,7 @@ internal sealed unsafe partial class FootIk : IDisposable
                + "｜右跟" + M(LastGHeelR, 1000f) + " 右趾" + M(LastGToeR, 1000f) + " mm"
                + "｜根-pos.Y " + rootDelta + " mm"
                + "\n状态 帧" + LastPlayerFrame + "｜Mode=" + LastMode
-               + "｜Jump=" + LastJumping + "｜Eligible=" + LastEligible + "｜HaveRays=" + LastHaveRays
+               + "｜Jump=" + LastJumping + "｜空中=" + LastAirborne + "｜Eligible=" + LastEligible + "｜HaveRays=" + LastHaveRays
                + "｜根兜底=" + LastRootFallback + "｜支撑脚=" + (LastSupportPinned < 0 ? "无" : LastSupportPinned == 0 ? "左" : "右")
                + "｜踝高比 " + (float.IsFinite(LastUpL) ? LastUpL.ToString("0.000") : "无")
                + "｜权重 " + LastW.ToString("0.00")
@@ -1632,8 +1752,8 @@ internal sealed unsafe partial class FootIk : IDisposable
                + "\n精确网格 " + (LastMeshValid
                     ? $"True｜三角 {LastMeshTris}｜刷新 {LastMeshMs:0.00} ms｜缓存 {LastMeshAge} 帧｜序号 {LastMeshSeq}"
                     : "False（回退射线）")
-               + "｜精确脚 左" + (LastExactUsed ? (LastExactFootL ? $"精确({LastExactHitsL}点)" : "回退射线") : "未用")
-               + " 右" + (LastExactUsed ? (LastExactFootR ? $"精确({LastExactHitsR}点)" : "回退射线") : "未用")
+               + "｜精确脚 左" + (LastExactUsed ? (LastExactFootL ? $"精确({LastExactHitsL}/12={LastExactHitsL * 100 / FootSamples}%)" : "无接触") : "未用")
+               + " 右" + (LastExactUsed ? (LastExactFootR ? $"精确({LastExactHitsR}/12={LastExactHitsR * 100 / FootSamples}%)" : "无接触") : "未用")
                + "\n下沉规范 " + LastDropSpec
                + "\n射线 " + LastRayInfo
                + (DebugLift != 0f ? "｜【模拟】左脚地面 +" + M(DebugLift, 1000f) + " mm" : "");
@@ -1713,6 +1833,7 @@ internal sealed unsafe partial class FootIk : IDisposable
                 HipDh = Horizontal(aw - hw),
                 LegLen = (Vector3.Distance(H[f], K[f]) + Vector3.Distance(K[f], A[f])) * sy,
                 Side = RollStrength > 0f ? SideOf(c.Normal[1 + f * 2], tw - aw) : 0f,
+                Exact = c.ExactUsed && c.ExactFootOk[f],
             };
         }
 
