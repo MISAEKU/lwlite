@@ -80,6 +80,8 @@ internal sealed class FootPlan
     public float DropDemandRaw;
     public bool DiagAnchor;
     public float DiagAnchorRel = float.NaN;
+    public float DiagDropCap = float.NaN;
+    public float DiagHighCap = float.NaN;
 
     public struct Foot
     {
@@ -89,9 +91,10 @@ internal sealed class FootPlan
         public float Up;
         public float Speed;
         public float HipDy, HipDh, LegLen;
+        /// <summary>腿完全折起时髋到踝的最小距离 |大腿-小腿|（世界单位）。</summary>
+        public float MinReach;
         public float Side;
-        /// <summary>支撑面法线 Y（1 = 水平平台；明显小于 1 = 斜坡）。斜坡上的高差交给脚部 IK 跟随，
-        /// 不能当成"低平台"去压整个身体，否则上下坡会一路把人物往下拽。</summary>
+        /// <summary>支撑面法线 Y（1 = 水平平台；明显小于 1 = 斜坡），供地形分类与诊断使用。</summary>
         public float NormalY;
         /// <summary>这只脚的地面来自真实碰撞网格的同一支撑面（GHeel/GToe 是同一平面的外推）。
         /// 此时不能再把"脚尖比脚跟低"当成跨平台深低点接管，否则陡坡/楼梯上会把整个人往下拽。</summary>
@@ -195,6 +198,7 @@ internal sealed class FootPlan
         Span<bool> low = stackalloc bool[2];    // 脚底地面低于根平面（低点脚）
         Span<bool> deep = stackalloc bool[2];   // 低得超过原版弃权线（1.5×MaxDrop）：悬空脚
         Span<float> upCorr = stackalloc float[2];
+        Span<float> foldCap = stackalloc float[2]; // 每只脚完全折起前还能往上抬多少（= MaxLift - 最小髋踝距）
         var reachTime = Math.Clamp(float.IsFinite(LowReachTime) ? LowReachTime : 0.25f, 0.05f, 1.5f) / rk;
         for (var f = 0; f < 2; f++)
         {
@@ -206,10 +210,9 @@ internal sealed class FootPlan
             // 没有这个死区，脚在台阶/平台边沿轻微起伏时 deep 会逐帧翻转，Drop 目标就在 0 与最低点之间抽。
             var wasLow = LowHold[f];
             var wasDeep = DeepHold[f];
-            // 斜坡（法线明显倾斜）上的高差是连续地形，不是"低平台"：只让脚部 IK 俯仰/伸腿跟随，不触发身体下沉。
-            // 否则下坡时前脚永远低于根平面、上坡时后脚永远低于根平面，身体会被一路往下拽/IK 看似失效。
-            var onSlope = ok[f] && ft.NormalY > 0.001f && ft.NormalY < 0.985f;
-            var lowNow = ok[f] && LowGround && !onSlope && (raise[f] < -0.05f || (wasLow && raise[f] < -0.02f));
+            // 低点判定包含斜坡：脚比根平面低超过 5 cm 就算低点（下坡前脚、上坡后脚都会触发）。
+            // 斜坡上的过深由下面的"高平台脚折叠上限"和平面聚类兜住，不能再整类排除，否则斜坡下沉 IK 直接失效。
+            var lowNow = ok[f] && LowGround && (raise[f] < -0.05f || (wasLow && raise[f] < -0.02f));
             LowHold[f] = lowNow;
             var deepNow = lowNow && (raise[f] < -1.5f * inp.MaxDrop || (wasDeep && raise[f] < -1.15f * inp.MaxDrop));
             DeepHold[f] = deepNow;
@@ -219,11 +222,12 @@ internal sealed class FootPlan
             // 悬空/下探姿势的脚踝本来就不在站立高度（Up≠0），直接用偏移会差 Up×腿长 那么多。
             // 补偿量 = -Up×腿长（悬空脚踝偏低 Up<0 → 目标反而要往上抬回平台的踝高）。
             var legW = ft.LegLen > 0.05f && float.IsFinite(ft.LegLen) ? ft.LegLen : 0f;
-            // 深低点脚始终做绝对踝高补偿（走动中也一样，否则走着吸不到平台）；
-            // 浅低点脚随 Moving 平滑淡出，去掉原来 mv<0.05 的硬切换。
-            upCorr[f] = low[f] && legW > 0f
-                ? -ft.Up * legW * (deep[f] ? 1f : 1f - LegIk.SmoothStep(0.05f, 0.30f, mv))
-                : 0f;
+            // 低点脚始终做绝对踝高补偿：目标脚踝 = 对应平台高度 + 站立踝高，与动画脚踝当前高低无关。
+            // 不能随着 Moving 淡出 —— 淡出后动画脚踝偏低（Up<0）时目标会整体下沉 Up×腿长，
+            // 走动 / 原地转身时低平台那只脚就会直接插进地里。摆腿回收由上面的权重门负责，不靠这里削补偿。
+            upCorr[f] = low[f] && legW > 0f ? -ft.Up * legW : 0f;
+            var minReach = ft.MinReach > 1e-4f && float.IsFinite(ft.MinReach) ? ft.MinReach : 0.123f * legW;
+            foldCap[f] = legW > 0f ? MathF.Max(0.03f * legW, inp.MaxLift - minReach) : inp.MaxLift;
             var plantedTarget = 0f;
             var followTarget = 0f;
             if (ok[f])
@@ -303,10 +307,32 @@ internal sealed class FootPlan
 
         // ══ 躯干下沉（Drop）严格规范 v0.8.21.0 ═════════════════════════════════
         // 仅作用于低点判定模式（LowGround）。关闭低点判定时走下面原来的老公式，保持旧行为不变。
-        // D4 唯一物理上限：低点模式固定 max(MaxDrop, MaxLift)。
-        // 0.8.21 曾把旧配置的 LowWalkShare 乘到这里，而现场配置是 0 → cap=0 →
-        // 整个下沉判定恒关（右腿于是只能一直伸直去够）。现在这个比例彻底不参与下沉。
-        var dropCap = LowGround ? MathF.Max(inp.MaxDrop, inp.MaxLift) : inp.MaxDrop;
+        // D4 物理上限：低点模式 = min(max(MaxDrop, MaxLift), 高平台脚折叠上限)。
+        // 只要还有一只脚踩在比最低脚更高的平台上，身体下沉就必须靠这只脚屈膝（+shift）把脚留在平台上；
+        // 它能贡献的抬升最多是"完全折起"前的余量 foldCap = MaxLift - 最小髋踝距。
+        // 下陷高度超过这个余量，高平台那只脚就会被拉离平台、人被吸进地里。
+        var highFootCap = float.PositiveInfinity;
+        if (LowGround)
+        {
+            var lowMinRaise = float.PositiveInfinity;
+            for (var f = 0; f < 2; f++)
+                if (ok[f] && low[f] && raise[f] < -0.035f) lowMinRaise = MathF.Min(lowMinRaise, raise[f]);
+            if (float.IsFinite(lowMinRaise))
+            {
+                for (var f = 0; f < 2; f++)
+                {
+                    if (!ok[f] || raise[f] <= lowMinRaise + 0.06f) continue;
+                    // 高脚按这个下沉量需要贡献的 +shift = (raise_high - X) + d + upCorr_high ≤ foldCap
+                    var budget = foldCap[f] - MathF.Max(0f, raise[f] - inp.X) - MathF.Max(0f, upCorr[f]);
+                    if (budget < highFootCap) highFootCap = budget;
+                }
+            }
+        }
+        var dropCap = LowGround
+            ? MathF.Max(0f, MathF.Min(MathF.Max(inp.MaxDrop, inp.MaxLift), highFootCap))
+            : inp.MaxDrop;
+        DiagDropCap = dropCap;
+        DiagHighCap = highFootCap;
         var dropTarget = 0f;
 
         if (!LowGround)
@@ -362,7 +388,7 @@ internal sealed class FootPlan
             // D3 需求脚：有效、已启动、低点滞回 LowHold 为真，且脚底地面本身低于根平面（raise < -3.5 cm，
             //    用不含台阶平滑 X 的 raise 判定，避免下台阶瞬间 X>0 被误当成低点）。
             //    深度 = -(raise - X)（X 为台阶平滑已经扣掉的视觉偏移，避免与 Drop 重复计算）。
-            // D4 统一上限：cap = max(MaxDrop, MaxLift)；站立与移动共用同一 cap，不受任何比例开关影响。
+            // D4 上限：cap = min(max(MaxDrop, MaxLift), 高平台脚折叠余量)；站立与移动共用同一 cap。
             // D5 锁定与释放：进入阈值 3.5 cm；保持阈值 1.5 cm；锚点仍在而需求短暂消失保留 0.14 s，
             //    锚点丢失保留 0.08 s。保持期间若需求深度变化（平台切换/移动落点变化）立即按新深度更新，
             //    保证“每一次移动”都精确跟随，同时避免单帧缺失或边沿闪烁。
@@ -444,7 +470,8 @@ internal sealed class FootPlan
                     if (!(legLen > 0.05f) || !float.IsFinite(legLen)) legLen = inp.MaxDrop * 2.5f;
                     lo = -MathF.Max(inp.MaxDrop * 1.5f, legLen * 1.1f);
                 }
-                shift = Math.Clamp(Level[f] - inp.GRoot - inp.Applied + upCorr[f], lo, inp.MaxLift) * w;
+                var hi = MathF.Min(inp.MaxLift, foldCap[f]);
+                shift = Math.Clamp(Level[f] - inp.GRoot - inp.Applied + upCorr[f], lo, hi) * w;
                 p = PitchS[f] * w;
                 r = Math.Clamp(SideS[f] * Math.Clamp(inp.Roll, 0f, 1f) * w, -MathF.Tan(MaxRoll), MathF.Tan(MaxRoll));
                 // 只要有任何一个输入是 NaN（比如根地面这一帧没读到），Math.Clamp 会把 NaN 原样放出来。
@@ -465,6 +492,7 @@ internal sealed class FootPlan
         return $"活动={(DropActive ? "是" : "否")}"
                + "｜锚点=" + (DiagAnchor ? "有" : "无") + "(最大raise " + Mm(DiagAnchorRel) + " mm)"
                + "｜需求深度 " + Mm(DropDemandRaw) + " mm"
+               + "｜上限 " + Mm(DiagDropCap) + " mm(高脚折叠 " + Mm(DiagHighCap) + ")"
                + "｜保持 " + Mm(DropHold) + " mm"
                + "｜丢失计时 " + DropLost.ToString("0.00") + " s";
     }

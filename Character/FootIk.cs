@@ -1359,7 +1359,11 @@ internal sealed unsafe partial class FootIk : IDisposable
                 var ddx = sX[i] - sX[j];
                 var ddz = sZ[i] - sZ[j];
                 var dh = MathF.Sqrt(ddx * ddx + ddz * ddz);
-                if (MathF.Abs(sY[i] - sY[j]) > 0.02f + 0.85f * dh) continue;
+                // 平缓/平台面：只允许很小的起伏，任何台阶都不会跨相邻点合并；
+                // 斜坡面（法线明显倾斜）：按坡面高差放宽到约 49°，保证斜坡 12 点连成同一张坡面。
+                var sloped = MathF.Min(sN[i].Y, sN[j].Y) < 0.985f;
+                var maxDy = sloped ? 0.02f + 1.15f * dh : 0.025f + 0.10f * dh;
+                if (MathF.Abs(sY[i] - sY[j]) > maxDy) continue;
                 var ri = FindRoot(parent, i);
                 var rj = FindRoot(parent, j);
                 if (ri != rj) parent[rj] = ri;
@@ -1847,6 +1851,8 @@ internal sealed unsafe partial class FootIk : IDisposable
             // 诊断：只抬高"左脚底下的地面"这个输入值，后面所有逻辑一行不改
             if (f == 0 && DebugLift != 0f && float.IsFinite(gh)) gh += DebugLift;
             var hw = ToWorld(skel, H[f]);
+            var l1 = Vector3.Distance(H[f], K[f]) * sy;
+            var l2 = Vector3.Distance(K[f], A[f]) * sy;
 
             feetIn[f] = new FootPlan.Foot
             {
@@ -1858,7 +1864,8 @@ internal sealed unsafe partial class FootIk : IDisposable
                 Speed = c.FootSpeed[f],
                 HipDy = hw.Y - aw.Y,
                 HipDh = Horizontal(aw - hw),
-                LegLen = (Vector3.Distance(H[f], K[f]) + Vector3.Distance(K[f], A[f])) * sy,
+                LegLen = l1 + l2,
+                MinReach = MathF.Abs(l1 - l2),
                 Side = RollStrength > 0f ? SideOf(c.Normal[1 + f * 2], tw - aw) : 0f,
                 NormalY = float.IsFinite(c.Normal[1 + f * 2].Y) && c.Normal[1 + f * 2].Y > 0.001f
                     ? c.Normal[1 + f * 2].Y : 1f,
