@@ -5,7 +5,7 @@ using System.Runtime.InteropServices;
 using FFXIVClientStructs.FFXIV.Client.System.Framework;
 using FFXIVClientStructs.FFXIV.Common.Component.BGCollision;
 
-namespace LightwardenLite.Character;
+namespace Slk.Character;
 
 /// <summary>
 /// 一格真实碰撞地面三角形（世界空间）。参考 RagdollSystem/AdvancedRagdoll 的

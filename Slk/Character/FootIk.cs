@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Numerics;
 using System.Threading;
@@ -15,7 +15,7 @@ using RenderSkeleton = FFXIVClientStructs.FFXIV.Client.Graphics.Render.Skeleton;
 using GameObjectKind = FFXIVClientStructs.FFXIV.Client.Game.Object.ObjectKind;
 using CsCharacter = FFXIVClientStructs.FFXIV.Client.Game.Character.Character;
 
-namespace LightwardenLite.Character;
+namespace Slk.Character;
 
 /// <summary>
 /// 足部 IK —— 原版 Lightwarden 的 <c>FootIk</c>（plugin/FootIk.cs，AGPL v3）移植。
@@ -26,10 +26,9 @@ namespace LightwardenLite.Character;
 ///      （髋 → 膝 → 踝 → 趾）。我上一版用 asi_a/b/c，而 asi_c 只是中间骨，
 ///      所以报告里"小腿长 0.047 m" —— 两骨解算拿到的是错的腿，解出来必然是垃圾。
 ///
-///   ② **写回方式不对。** 在 IFramework.Update 里改骨骼会被下一次动画采样直接覆盖；
-///      必须在游戏的 anim.update 钩子里、<c>Original</c> 跑完之后写。写回要走 Havok 自己的
-///      <c>AccessBoneModelSpace(Propagate)</c> → <c>GetSyncedPoseLocalSpace()</c>，
-///      不能手改 InSync 标志位（Havok 不认，下一帧就丢）。
+///   2) Write-back. Must run inside the anim.update hook after Original() runs.
+///      0.9 follows Kinesis: batch local-pose writes (AccessBoneLocalSpace) then sync the model pose;
+///      the IK solve still reads Havok's synced model pose.
 ///
 ///   ③ **缺了落脚状态机。** 见 <see cref="FootPlan"/>。
 ///
@@ -88,7 +87,7 @@ internal sealed unsafe partial class FootIk : IDisposable
 
     /// <summary>
     /// 判断「这一坨起始于 <paramref name="start"/>、长 <paramref name="size"/> 的代码」是不是动画更新函数。
-    /// 由 <see cref="LightwardenLite.Game.SigScan.TryByAnchor"/> 在反查之后回调。
+    /// 由 <see cref="Slk.Game.SigScan.TryByAnchor"/> 在反查之后回调。
     ///
     /// 注意这里**不能用带 ?? 的宽序言**：0x40190 那个无关函数的序言是
     /// `48 89 5C 24 08 48 89 74 24 18 57 48 83 EC 30` —— 只有第 7 个字节不同，
@@ -100,26 +99,26 @@ internal sealed unsafe partial class FootIk : IDisposable
         if (size < 0x40 || size > 0x300) return false;
 
         // ① 中段那句「mov rdi,rdx; mov rsi,[rip+..]」—— 全 .text 唯一，入口被替换成跳转桩后它还在。
-        if (LightwardenLite.Game.SigScan.Contains(start, size, SurviveAnchor)) return true;
+        if (Slk.Game.SigScan.Contains(start, size, SurviveAnchor)) return true;
 
         // ② 更严的版本（连前面那句 movss 一起）—— 入口没被替换时成立。
-        if (LightwardenLite.Game.SigScan.Contains(start, size, BodyAnchor)) return true;
+        if (Slk.Game.SigScan.Contains(start, size, BodyAnchor)) return true;
 
         // ③ 序言原封不动也认 —— 但必须是逐字节相符的完整序言，一个 ?? 都不能有。
-        return LightwardenLite.Game.SigScan.StartsWith(start, AnimPrologue);
+        return Slk.Game.SigScan.StartsWith(start, AnimPrologue);
     }
 
     /// <summary>
-    /// 诊断输出（<c>/lwlite ik sig</c>）：把四条特征码的命中、几个关键 RVA 的字节、
+    /// 诊断输出（<c>/slk sig</c>）：把四条特征码的命中、几个关键 RVA 的字节、
     /// 以及"那儿是不是被留下了跳转"一次打全。
     /// </summary>
     public static string SigReport()
     {
         var sb = new System.Text.StringBuilder();
-        sb.Append(LightwardenLite.Game.SigScan.Describe(
+        sb.Append(Slk.Game.SigScan.Describe(
             new[] { SurviveAnchor, BodyAnchor, LooseAnchor }, 0xD4860, 0xD4877, 0xD486A, 0x40190));
         sb.Append('\n');
-        if (LightwardenLite.Game.SigScan.FunctionOf(0xD4860, out var f, out var sz))
+        if (Slk.Game.SigScan.FunctionOf(0xD4860, out var f, out var sz))
             sb.Append($"  0xD4860（长 0x{sz:X}）能当动画更新函数用吗：")
               .Append(AcceptAnimFunction(f, sz) ? "能（校验通过）" : "不能（校验不过）");
         else sb.Append("  0xD4860 不在 .pdata 里");
@@ -133,7 +132,7 @@ internal sealed unsafe partial class FootIk : IDisposable
     public long ForceRva { get; private set; }
 
     /// <summary>
-    /// 换一个地址重装钩子（<c>/lwlite ik addr &lt;RVA&gt;</c>）。先拆旧的，再从头走一遍定位。
+    /// 换一个地址重装钩子（<c>/slk addr &lt;RVA&gt;</c>）。先拆旧的，再从头走一遍定位。
     /// 手动指定时不做特征校验，只按 .pdata 查该 RVA 所属函数的起点 —— 这是"自动定位挑错层次"时的逃生门。
     /// </summary>
     public string Retry(long rva)
@@ -162,14 +161,126 @@ internal sealed unsafe partial class FootIk : IDisposable
         return (bytes, known);
     }
 
-    public const float StandSpeed = 0.3f, WalkSpeed = 1.0f;
-    public const float RayAbove = 0.9f, RayLength = 1.6f;
+    // ── 开发版实时调参（默认 = 0.9.0.0 写死常量；Configure() 每帧从配置写入） ──
+    internal float StandSpeed = 0.3f, WalkSpeed = 1.0f;
+    internal float RayAbove = 0.9f, RayLength = 1.6f;
     /// <summary>脚（脚跟/脚尖）射线的长度：根平面射线只到脚下 0.7 m；悬空的脚要探到围栏/高台下方的平台，
     /// 所以脚射线单独放长（自 pos.Y+0.9 往下 3.2 m → 够到 pos.Y 以下 2.3 m）。</summary>
-    public const float FootRayLength = 3.2f;
-    public const int MaxOthers = 10;
-    public const float OthersRange = 20f;
-    public const float StandingHip = 0.78f, StandingAnkle = 0.12f;
+    internal float FootRayLength = 3.2f;
+    internal int MaxOthers = 10;
+    internal float OthersRange = 20f;
+    internal float StandingHip = 0.78f, StandingAnkle = 0.12f;
+
+    internal float AnkleSpring = 0.069f;
+    internal float ResidualThigh = 8.6f, ResidualKnee = 10.5f, ResidualFoot = 7.5f;
+    internal float SkirtSecond = 0.5f;
+    internal float MaxLiftFactor = 0.65f, MaxDropFactor = 0.4f;
+    internal float MinShift = 0.002f, MinPitch = 0.002f, MinSide = 0.003f;
+    internal float RayRecheckDh = 0.015f, RayRecheckDy = 0.01f;
+    internal int RayMaxAge = 30;
+    internal float OutlierThreshold = 0.25f;
+    internal int OutlierMaxFrames = 8;
+    internal float AirUp = 0.025f, AirDown = 0.015f;
+
+    // 精确网格调参
+    private float MeshHalf = 1.5f;
+    private int MeshMaxTris = 9000;
+    private float FootHalfWidth = 0.045f;
+    private float FootEnterShare = 0.40f, FootReleaseShare = 0.20f;
+    private int ProbeIntervalFrames = 8;
+    private float PlaneClamp = 0.25f;
+    private float SlopeJoinFactor = 1.15f, FlatJoinFactor = 0.10f;
+    private int ExactHoldFrames = 6;
+    private float ExactHoldMatch = 0.12f;
+    private int MeshMoveFrames = 4, MeshIdleFrames = 30, MeshFailCooldown = 15;
+    private float MeshMoveDist = 0.30f, MeshHeightDist = 0.20f, MeshTinyMove = 0.03f, MeshTinyHeight = 0.03f;
+
+    private FootPlan.Tuning planTuning = FootPlan.Tuning.Default;
+
+    /// <summary>每帧把开发版调参写进 IK 各模块（Plugin.OnTick 调用）。</summary>
+    internal void Configure(DevTuning d)
+    {
+        StandSpeed = Math.Clamp(d.StandSpeed, 0f, 5f);
+        WalkSpeed = MathF.Max(StandSpeed + 0.05f, Math.Clamp(d.WalkSpeed, 0.05f, 10f));
+        RayAbove = Math.Clamp(d.RayAbove, 0.1f, 5f);
+        RayLength = Math.Clamp(d.RayLength, 0.2f, 8f);
+        FootRayLength = Math.Clamp(d.FootRayLength, 0.3f, 10f);
+        MaxOthers = Math.Clamp((int)MathF.Round(d.MaxOthers), 0, 64);
+        OthersRange = Math.Clamp(d.OthersRange, 1f, 80f);
+        StandingHip = Math.Clamp(d.StandingHip, 0.2f, 0.999f);
+        StandingAnkle = Math.Clamp(d.StandingAnkle, 0.005f, 0.5f);
+
+        AnkleSpring = Math.Clamp(d.AnkleSpring, 0.005f, 1f);
+        ResidualThigh = Math.Clamp(d.ResidualThigh, 0.1f, 60f);
+        ResidualKnee = Math.Clamp(d.ResidualKnee, 0.1f, 60f);
+        ResidualFoot = Math.Clamp(d.ResidualFoot, 0.1f, 60f);
+        SkirtSecond = Math.Clamp(d.SkirtSecond, 0f, 1f);
+        MaxLiftFactor = Math.Clamp(d.MaxLiftFactor, 0f, 2f);
+        MaxDropFactor = Math.Clamp(d.MaxDropFactor, 0f, 2f);
+        MinShift = Math.Clamp(d.MinShift, 0f, 0.1f);
+        MinPitch = Math.Clamp(d.MinPitch, 0f, 0.1f);
+        MinSide = Math.Clamp(d.MinSide, 0f, 0.1f);
+        RayRecheckDh = Math.Clamp(d.RayRecheckDh, 0.0005f, 0.5f);
+        RayRecheckDy = Math.Clamp(d.RayRecheckDy, 0.0005f, 0.5f);
+        RayMaxAge = Math.Clamp((int)MathF.Round(d.RayMaxAge), 1, 600);
+        OutlierThreshold = Math.Clamp(d.OutlierThreshold, 0.01f, 2f);
+        OutlierMaxFrames = Math.Clamp((int)MathF.Round(d.OutlierMaxFrames), 0, 120);
+        AirUp = Math.Clamp(d.AirUp, 0.001f, 0.5f);
+        AirDown = Math.Clamp(d.AirDown, 0.001f, 0.5f);
+
+        MeshHalf = Math.Clamp(d.MeshHalf, 0.5f, 4f);
+        MeshMaxTris = Math.Clamp((int)MathF.Round(d.MeshMaxTris), 200, 40000);
+        FootHalfWidth = Math.Clamp(d.FootHalfWidth, 0.005f, 0.2f);
+        FootEnterShare = Math.Clamp(d.FootEnterShare, 0.05f, 0.95f);
+        FootReleaseShare = Math.Clamp(d.FootReleaseShare, 0.02f, FootEnterShare);
+        ProbeIntervalFrames = Math.Clamp((int)MathF.Round(d.ProbeIntervalFrames), 1, 600);
+        PlaneClamp = Math.Clamp(d.PlaneClamp, 0.02f, 1f);
+        SlopeJoinFactor = Math.Clamp(d.SlopeJoinFactor, 0f, 5f);
+        FlatJoinFactor = Math.Clamp(d.FlatJoinFactor, 0f, 2f);
+        ExactHoldFrames = Math.Clamp((int)MathF.Round(d.ExactHoldFrames), 1, 120);
+        ExactHoldMatch = Math.Clamp(d.ExactHoldMatch, 0.01f, 1f);
+        MeshMoveFrames = Math.Clamp((int)MathF.Round(d.MeshMoveFrames), 1, 120);
+        MeshIdleFrames = Math.Clamp((int)MathF.Round(d.MeshIdleFrames), 1, 600);
+        MeshFailCooldown = Math.Clamp((int)MathF.Round(d.MeshFailCooldown), 0, 600);
+        MeshMoveDist = Math.Clamp(d.MeshMoveDist, 0.01f, 3f);
+        MeshHeightDist = Math.Clamp(d.MeshHeightDist, 0.01f, 3f);
+        MeshTinyMove = Math.Clamp(d.MeshTinyMove, 0.001f, 1f);
+        MeshTinyHeight = Math.Clamp(d.MeshTinyHeight, 0.001f, 1f);
+
+        LegIk.SoftFrom = Math.Clamp(d.LegSoftFrom, 0.85f, 0.9999f);
+        LegIk.MaxReachRatio = Math.Clamp(d.LegMaxReach, 0.85f, 0.99999f);
+        LegIk.MinReachMargin = Math.Clamp(d.LegMinReachMargin, 0f, 0.05f);
+        LegIk.KneeForward = Math.Clamp(d.LegKneeForward, 0f, 0.6f);
+
+        var t = FootPlan.Tuning.Default;
+        t.WeightTime = Math.Clamp(d.WeightTime, 0.005f, 2f);
+        t.PlantTime = Math.Clamp(d.PlantTime, 0.005f, 2f);
+        t.PlantTimeMoving = Math.Clamp(d.PlantTimeMoving, 0.005f, 2f);
+        t.LevelSettle = Math.Clamp(d.LevelSettle, 0.005f, 2f);
+        t.LevelSettleMoving = Math.Clamp(d.LevelSettleMoving, 0.005f, 2f);
+        t.LevelJump = Math.Clamp(d.LevelJump, 0.001f, 0.5f);
+        t.PitchSettle = Math.Clamp(d.PitchSettle, 0.005f, 2f);
+        t.PitchSettleMoving = Math.Clamp(d.PitchSettleMoving, 0.005f, 2f);
+        t.DropSettle = Math.Clamp(d.DropSettle, 0.005f, 2f);
+        t.StanceSlow = Math.Clamp(d.StanceSlow, 0f, 5f);
+        t.StanceFast = MathF.Max(t.StanceSlow + 0.02f, Math.Clamp(d.StanceFast, 0.05f, 10f));
+        t.SpeedFastLo = Math.Clamp(d.SpeedFastLo, 0.01f, 5f);
+        t.SpeedFastHi = MathF.Max(t.SpeedFastLo + 0.02f, Math.Clamp(d.SpeedFastHi, 0.05f, 12f));
+        t.MaxPitchDeg = Math.Clamp(d.MaxPitchDeg, 1f, 80f);
+        t.MaxPitchExactDeg = Math.Clamp(d.MaxPitchExactDeg, 1f, 80f);
+        t.MaxRollDeg = Math.Clamp(d.MaxRollDeg, 0f, 80f);
+        t.SideMax = Math.Clamp(d.SideMax, 0f, 2f);
+        t.SeenUnderMax = Math.Clamp(d.SeenUnderMax, 0f, 2f);
+        t.WalkDropShare = Math.Clamp(d.WalkDropShare, 0f, 1f);
+        t.StandGate = Math.Clamp(d.StandGate, 0f, 0.5f);
+        t.DropClampFactor = Math.Clamp(d.DropClampFactor, 0.1f, 5f);
+        t.FoldFloor = Math.Clamp(d.FoldFloor, 0f, 0.5f);
+        t.UpGateLo = Math.Clamp(d.UpGateLo, 0f, 0.9f);
+        t.UpGateHi = MathF.Max(t.UpGateLo + 0.005f, Math.Clamp(d.UpGateHi, 0.01f, 1.2f));
+        t.WalkUpLo = Math.Clamp(d.WalkUpLo, 0f, 1.2f);
+        t.WalkUpHi = MathF.Max(t.WalkUpLo + 0.005f, Math.Clamp(d.WalkUpHi, 0.01f, 1.5f));
+        planTuning = t;
+    }
 
     private volatile bool active;
     private bool others;
@@ -199,7 +310,7 @@ internal sealed unsafe partial class FootIk : IDisposable
 
     // ── 漏斗计数：从"每帧被调用"一路数到"真的写了骨头" ────────────────────
     // 用户反复说"不生效"，而这条链上有七道闸门。任何一道关着，结果都一样是"没反应"。
-    // 所以每一道都数。一条 /lwlite ik 就能看出卡在哪。
+    // 所以每一道都数。一条 /slk 就能看出卡在哪。
     public long FrameCalls { get; private set; }        // ① Frame 被调用
     public long PoseOk { get; private set; }            // ② 拿到人形骨架 + 骨映射
     public long EligibleSeen { get; private set; }      // ③ 判定为可接管（含入队判定）
@@ -221,7 +332,7 @@ internal sealed unsafe partial class FootIk : IDisposable
     /// </summary>
     internal float DebugLift;
 
-    // 上一帧的实际数值，给 /lwlite ik 看"到底为什么不动"
+    // 上一帧的实际数值，给 /slk 看"到底为什么不动"
     public float LastGRoot { get; private set; } = float.NaN;
     public float LastGHeelL { get; private set; } = float.NaN;
     public float LastGHeelR { get; private set; } = float.NaN;
@@ -233,17 +344,7 @@ internal sealed unsafe partial class FootIk : IDisposable
     public float LastDropTarget { get; private set; }
     public string LastDropSpec { get; private set; } = "未运行";
     public float LastDrawOffset { get; private set; } = float.NaN;
-    public float LastOffsetBase { get; private set; } = float.NaN;
-    public float LastOffsetWritten { get; private set; } = float.NaN;
-    public float LastOffsetApplied { get; private set; }
-    public float LastStepIkDrop { get; private set; }
-    public float LastStepX { get; private set; }
-    public bool LastStepHave { get; private set; }
-    public bool LastStepHookReady { get; private set; }
     public bool LastVisualHave { get; private set; }
-    public float LastVisualBase { get; private set; } = float.NaN;
-    public float LastVisualWritten { get; private set; } = float.NaN;
-    public float LastSubmittedY { get; private set; } = float.NaN;
     public float LastW { get; private set; }
     public float LastUpL { get; private set; } = float.NaN;
     public float LastPosY { get; private set; } = float.NaN;
@@ -301,7 +402,6 @@ internal sealed unsafe partial class FootIk : IDisposable
     private float largestLift, largestDrop;
     private int adjusting;
     private int walkingNow;
-    private StepSmoother? smoother;
     private IGameInteropProvider? interop;
     private ISigScanner? scanner;
     private nint hookedAt;
@@ -310,8 +410,7 @@ internal sealed unsafe partial class FootIk : IDisposable
     private Vector3? forceBaseA;
 
     // ── 精确碰撞网格缓存（仅本地玩家） ────────────────────────────────────────
-    private const float MeshHalf = 1.5f;
-    private const int MeshMaxTris = 9000;
+    // MeshHalf / MeshMaxTris 已移到上方「开发版实时调参」字段。
     private readonly List<Vector3> groundVerts = new();
     private GroundTri[] groundTris = Array.Empty<GroundTri>();
     private int groundTriCount;
@@ -326,16 +425,11 @@ internal sealed unsafe partial class FootIk : IDisposable
     private const int FootSamples = 12;
     private static readonly float[] SampleT = { -0.25f, 0.20f, 0.65f, 1.05f };
     private static readonly float[] SampleL = { -1f, 0f, 1f };
-    private const float FootHalfWidth = 0.045f;
-    // 平台切换按"接地面积百分比"：
+    // 平台切换按"接地面积百分比"（FootHalfWidth / FootEnterShare / FootReleaseShare 已移到上方调参字段）：
     //   进入另一平台：该平台至少占 40%（5/12 = 41.7%，4/12 = 33.3% 不够）；
     //   放弃当前平台：当前平台少于 20%（2/12 = 16.7% 放弃，3/12 = 25% 仍保留）。
-    private const float FootEnterShare = 0.40f;
-    private const float FootReleaseShare = 0.20f;
-    private const int FootEnterCount = (int)(FootSamples * FootEnterShare) + 1;     // 5/12 = 41.7%
-    private const int FootReleaseCount = (int)(FootSamples * FootReleaseShare) + 1; // 3/12 = 25%；少于 3（2/12=16.7%）即放弃
     // 无位移也会触发的自检间隔（帧）：原地转身 / 站着不动时也周期性重扫碰撞网格、强制重打射线，不靠 Position 位移驱动。
-    private const int ProbeIntervalFrames = 8;
+    // ProbeIntervalFrames 已移到上方调参字段。
     // 根平面采样点：中心 + 半径 10 cm 的 8 点 + 半径 20~21 cm 的 8 点。
     // 站到高台边缘/两平台交界时，正下方可能已经是低平台，扩大一圈仍能找到逻辑高度附近的高台真实表面。
     private static readonly float[] RootOffX = { 0f, 0.10f, -0.10f, 0f, 0f, 0.08f, 0.08f, -0.08f, -0.08f, 0.21f, -0.21f, 0f, 0f, 0.15f, 0.15f, -0.15f, -0.15f };
@@ -346,6 +440,8 @@ internal sealed unsafe partial class FootIk : IDisposable
         public int Count;
         public readonly int[] Thigh = new int[2], Knee = new int[2], Foot = new int[2], Toe = new int[2];
         public readonly int[] SkirtF = { -1, -1 }, SkirtS = { -1, -1 };
+        public int Waist = -1;
+        public int[] Parents = Array.Empty<int>();
         public float StandAnkle;
         public float LegLength;
         public float StandToe = float.NaN;
@@ -356,7 +452,6 @@ internal sealed unsafe partial class FootIk : IDisposable
     {
         public uint EntityId;
         public ushort Index;
-        public StepState? Steps;
         public readonly FootPlan Plan = new();
         public bool Eligible;
         public float SpeedWeight, Speed;
@@ -409,6 +504,17 @@ internal sealed unsafe partial class FootIk : IDisposable
         public readonly bool[] PreviewRayCached = new bool[5];
         public bool HavePreview;
         public float VisualDrop;
+        // Kinesis-style pose-layer state: ankle correction spring, residual easing, per-frame local edits.
+        public readonly float[] Corr = new float[2], CorrV = new float[2];
+        public readonly int[] BasisBone = { -1, -1, -1, -1, -1, -1, -1, -1, -1, -1 };
+        public readonly Quaternion[] BasisRot = new Quaternion[10];
+        public readonly Quaternion[] Residual = new Quaternion[10];
+        public bool Easing;
+        public readonly int[] EditBone = new int[12];
+        public readonly Quaternion[] EditRot = new Quaternion[12];
+        public readonly bool[] EditMove = new bool[12];
+        public readonly Vector3[] EditTrans = new Vector3[12];
+        public int EditCount;
         public Vector2 Vel;
         public Vector2 Grad;
         public float Moving;
@@ -422,6 +528,12 @@ internal sealed unsafe partial class FootIk : IDisposable
         public int WroteBone;
         public Quaternion WroteRot;
         public long WroteFrame;
+
+        public Chara()
+        {
+            for (var i = 0; i < 10; i++) { BasisRot[i] = Quaternion.Identity; Residual[i] = Quaternion.Identity; }
+            for (var i = 0; i < 12; i++) EditRot[i] = Quaternion.Identity;
+        }
     }
 
     // ── 钩子 ──────────────────────────────────────────────────────────────────
@@ -445,23 +557,23 @@ internal sealed unsafe partial class FootIk : IDisposable
             var how = "";
             SigIndex = -1;
 
-            // ⓪ 手动指定（/lwlite ik addr <RVA>）：运行时不认任何特征码，只按 .pdata 查这个 RVA 所属函数。
+            // ⓪ 手动指定（/slk addr <RVA>）：运行时不认任何特征码，只按 .pdata 查这个 RVA 所属函数。
             //    留着这条路是因为这台机器上函数的开头被运行时换成了间接跳转桩，
             //    万一自动定位挑错了层次，可以在游戏里一个一个试，不用重新编译。
-            if (ForceRva > 0 && LightwardenLite.Game.SigScan.FunctionOf(ForceRva, out var ff, out var szf))
+            if (ForceRva > 0 && Slk.Game.SigScan.FunctionOf(ForceRva, out var ff, out var szf))
             {
                 at = ff;
-                how = $"手动指定 RVA 0x{ForceRva:X} → 函数 0x{LightwardenLite.Game.SigScan.Rva(ff):X}"
+                how = $"手动指定 RVA 0x{ForceRva:X} → 函数 0x{Slk.Game.SigScan.Rva(ff):X}"
                     + $"（长 0x{szf:X}，校验：" + (AcceptAnimFunction(ff, szf) ? "通过" : "未通过") + "）";
             }
             // ① 首选：主锚点（全 .text 唯一，入口被换成跳转桩也不受影响）→ .pdata 反查函数起点。
-            else if (LightwardenLite.Game.SigScan.TryByAnchor(SurviveAnchor, AcceptAnimFunction, out var fs1, out var n1))
+            else if (Slk.Game.SigScan.TryByAnchor(SurviveAnchor, AcceptAnimFunction, out var fs1, out var n1))
             {
                 at = fs1;
                 how = "主锚点（" + n1 + "）";
             }
             // ② 次选：更严的中段锚点（入口没被替换时成立）。
-            else if (LightwardenLite.Game.SigScan.TryByAnchor(BodyAnchor, AcceptAnimFunction, out var fs1b, out var n1b))
+            else if (Slk.Game.SigScan.TryByAnchor(BodyAnchor, AcceptAnimFunction, out var fs1b, out var n1b))
             {
                 at = fs1b;
                 how = "中段锚点（" + n1b + "）";
@@ -469,13 +581,13 @@ internal sealed unsafe partial class FootIk : IDisposable
             // ③ 再次：这个 exe（国服当前 build）里它固定是 RVA 0xD4860。
             //    直取不是"盲挂"—— 必须过 .pdata 查表 + AcceptAnimFunction 校验；
             //    将来游戏更新把那块代码改了，校验不通过，就不会挂到错地方去。
-            else if (LightwardenLite.Game.SigScan.Known(0xD4860, AcceptAnimFunction, out var fs0, out var sz0))
+            else if (Slk.Game.SigScan.Known(0xD4860, AcceptAnimFunction, out var fs0, out var sz0))
             {
                 at = fs0;
-                how = $"内建 RVA 0xD4860 → 函数 0x{LightwardenLite.Game.SigScan.Rva(fs0):X}（长 0x{sz0:X}，已校验）";
+                how = $"内建 RVA 0xD4860 → 函数 0x{Slk.Game.SigScan.Rva(fs0):X}（长 0x{sz0:X}，已校验）";
             }
             // ④ 再次：宽松锚点，同样靠 .pdata + 校验挑。
-            else if (LightwardenLite.Game.SigScan.TryByAnchor(LooseAnchor, AcceptAnimFunction, out var fs2, out var n2))
+            else if (Slk.Game.SigScan.TryByAnchor(LooseAnchor, AcceptAnimFunction, out var fs2, out var n2))
             {
                 at = fs2;
                 how = "宽松锚点（" + n2 + "）";
@@ -487,25 +599,25 @@ internal sealed unsafe partial class FootIk : IDisposable
             {
                 for (var k = 0; k < AnimSigs.Length; k++)
                 {
-                    if (!LightwardenLite.Game.SigScan.TryScan(AnimSigs[k], out var raw)) continue;
-                    if (!LightwardenLite.Game.SigScan.FunctionOf(LightwardenLite.Game.SigScan.Rva(raw), out var f, out var sz)) continue;
+                    if (!Slk.Game.SigScan.TryScan(AnimSigs[k], out var raw)) continue;
+                    if (!Slk.Game.SigScan.FunctionOf(Slk.Game.SigScan.Rva(raw), out var f, out var sz)) continue;
                     if (!AcceptAnimFunction(f, sz)) continue;
                     at = f;
                     SigIndex = k;
-                    how = $"第 {k + 1}/{AnimSigs.Length} 条特征码（RVA 0x{LightwardenLite.Game.SigScan.Rva(raw):X}）"
-                        + $"→ .pdata 函数起点 0x{LightwardenLite.Game.SigScan.Rva(f):X}（长 0x{sz:X}）";
+                    how = $"第 {k + 1}/{AnimSigs.Length} 条特征码（RVA 0x{Slk.Game.SigScan.Rva(raw):X}）"
+                        + $"→ .pdata 函数起点 0x{Slk.Game.SigScan.Rva(f):X}（长 0x{sz:X}）";
                     break;
                 }
 
-                if (at == 0 && LightwardenLite.Game.SigScan.TryScanAny(AnimSigs, scanner, out var raw2, out var hit2, out var how2))
+                if (at == 0 && Slk.Game.SigScan.TryScanAny(AnimSigs, scanner, out var raw2, out var hit2, out var how2))
                 {
-                    if (LightwardenLite.Game.SigScan.FunctionOf(LightwardenLite.Game.SigScan.Rva(raw2), out var f3, out var sz3)
+                    if (Slk.Game.SigScan.FunctionOf(Slk.Game.SigScan.Rva(raw2), out var f3, out var sz3)
                         && AcceptAnimFunction(f3, sz3))
                     {
                         at = f3;
                         SigIndex = hit2;
-                        how = $"{how2}（RVA 0x{LightwardenLite.Game.SigScan.Rva(raw2):X}）"
-                            + $"→ .pdata 函数起点 0x{LightwardenLite.Game.SigScan.Rva(f3):X}（长 0x{sz3:X}）";
+                        how = $"{how2}（RVA 0x{Slk.Game.SigScan.Rva(raw2):X}）"
+                            + $"→ .pdata 函数起点 0x{Slk.Game.SigScan.Rva(f3):X}（长 0x{sz3:X}）";
                     }
                 }
             }
@@ -514,23 +626,23 @@ internal sealed unsafe partial class FootIk : IDisposable
             {
                 Status = "找不到游戏的动画更新函数 —— 锚点 + " + AnimSigs.Length + " 条特征码全都对不上"
                          + "（自扫 PE、.pdata 反查、Dalamud 扫描器都试过）。已关闭。\n"
-                         + LightwardenLite.Game.SigScan.Describe(
+                         + Slk.Game.SigScan.Describe(
                                new[] { SurviveAnchor, BodyAnchor, LooseAnchor }, 0xD4860, 0xD4877, 0xD486A, 0x40190);
-                Plugin.Log.Warning("[LWLite] 足部IK: " + Status);
+                Plugin.Log.Warning("[Slk] 足部IK: " + Status);
                 return false;
             }
 
             hookedAt = at;
             hook = interop.HookFromAddress<AnimUpdateDelegate>(at, Detour);
             hook.Enable();
-            Status = $"就绪（{how}，RVA 0x{LightwardenLite.Game.SigScan.Rva(at):X}）";
+            Status = $"就绪（{how}，RVA 0x{Slk.Game.SigScan.Rva(at):X}）";
 
             // 说明入口形态：这台机器上函数开头被运行时换成了 `jmp [0x4000282x]` 这样的间接跳转桩，
             // 这不是异常（游戏自己就这么跑），而是"为什么按序言认函数永远认不出来"的原因。
-            var stub = LightwardenLite.Game.SigScan.StubInfo(at);
+            var stub = Slk.Game.SigScan.StubInfo(at);
             if (stub.Length > 0) Status += "｜入口 " + stub;
 
-            Plugin.Log.Information($"[LWLite] 足部IK: 已钩住游戏动画更新 @ 0x{at:X}（{how}，RVA 0x{LightwardenLite.Game.SigScan.Rva(at):X}）");
+            Plugin.Log.Information($"[Slk] 足部IK: 已钩住游戏动画更新 @ 0x{at:X}（{how}，RVA 0x{Slk.Game.SigScan.Rva(at):X}）");
             return true;
         }
         catch (Exception ex)
@@ -538,7 +650,7 @@ internal sealed unsafe partial class FootIk : IDisposable
             try { hook?.Dispose(); } catch { }
             hook = null;
             Status = "建立钩子失败：" + ex.Message;
-            Plugin.Log.Error(ex, "[LWLite] 足部IK: 钩子建立失败，本会话关闭");
+            Plugin.Log.Error(ex, "[Slk] 足部IK: 钩子建立失败，本会话关闭");
             return false;
         }
     }
@@ -549,7 +661,7 @@ internal sealed unsafe partial class FootIk : IDisposable
         Failed = true;
         active = false;
         Status = "出错后已停止：" + ex.GetType().Name + " " + ex.Message;
-        Plugin.Log.Error(ex, "[LWLite] 足部IK: 运行出错，本会话关闭");
+        Plugin.Log.Error(ex, "[Slk] 足部IK: 运行出错，本会话关闭");
         try { Plugin.Print("[足部IK] 运行出错，本会话关闭：" + Status); } catch { }
     }
 
@@ -566,6 +678,9 @@ internal sealed unsafe partial class FootIk : IDisposable
     {
         "j_sk_f_a_l"u8.ToArray(), "j_sk_f_a_r"u8.ToArray(), "j_sk_s_a_l"u8.ToArray(), "j_sk_s_a_r"u8.ToArray(),
     };
+
+    /// <summary>Waist bone: Kinesis-style pelvis drop is written into its local translation.</summary>
+    private static readonly byte[] WaistName = "n_hara"u8.ToArray();
 
     private static bool NameIs(hkaBone* bones, int i, ReadOnlySpan<byte> name)
     {
@@ -634,6 +749,14 @@ internal sealed unsafe partial class FootIk : IDisposable
                     r.Knee[f] = idx[f * 4 + 1];
                     r.Foot[f] = idx[f * 4 + 2];
                     r.Toe[f] = idx[f * 4 + 3];
+                }
+
+                r.Parents = new int[n];
+                for (var i = 0; i < n; i++) r.Parents[i] = parents[i];
+                for (var i = 1; i < n; i++)
+                {
+                    if (!NameIs(sk->Bones.Data, i, WaistName)) continue;
+                    if (IsAncestor(parents, n, i, r.Thigh[0]) && IsAncestor(parents, n, i, r.Thigh[1])) { r.Waist = i; break; }
                 }
 
                 for (var i = 0; i < n; i++)
@@ -713,7 +836,7 @@ internal sealed unsafe partial class FootIk : IDisposable
     private static Vector3 ToWorld(RenderSkeleton* s, Vector3 p)
         => N(s->Transform.Position) + Vector3.Transform(p * N(s->Transform.Scale), N(s->Transform.Rotation));
 
-    private static bool Standing(hkaPose* pose, BoneMap map)
+    private bool Standing(hkaPose* pose, BoneMap map)
     {
         var d = pose->ModelPose.Data;
         if (!(map.LegLength > 1e-3f)) return false;
@@ -734,8 +857,8 @@ internal sealed unsafe partial class FootIk : IDisposable
         return l > 1e-4f ? LegIk.SideRise(normal, LegIk.Right(heelToToe / l)) : 0f;
     }
 
-    /// <summary>从脚上方 0.9 m 往下打一条射线，取地面高度与法线。</summary>
-    private static float Ray(float x, float bodyY, float z, out Vector3 normal, float length = RayLength)
+    /// <summary>从脚上方 RayAbove 米往下打一条射线，取地面高度与法线。</summary>
+    private float Ray(float x, float bodyY, float z, out Vector3 normal, float length)
     {
         normal = Vector3.UnitY;
         var o = new Vector3(x, bodyY + RayAbove, z);
@@ -752,11 +875,10 @@ internal sealed unsafe partial class FootIk : IDisposable
     // ── 每帧：收集角色与地面 ──────────────────────────────────────────────────
 
     public void Frame(IGameInteropProvider interop, ISigScanner scanner, bool on, bool othersToo, float skirt,
-                      float dt, bool aloft, bool emotes, bool walk, StepSmoother? steps = null)
+                      float dt, bool aloft, bool emotes, bool walk)
     {
         skirtFollow = float.IsFinite(skirt) ? Math.Clamp(skirt, 0f, 1f) : 0.7f;
         emotesOn = emotes;
-        smoother = steps;
         frame++;
         frameThread = Environment.CurrentManagedThreadId;
         if (!float.IsFinite(dt) || dt <= 0f) dt = 1f / 60f;
@@ -865,6 +987,7 @@ internal sealed unsafe partial class FootIk : IDisposable
             if (dist > 4f || MathF.Abs(pos.Y - c.LastPos.Y) > 1.5f)
             {
                 c.Plan.Reset();
+                ResetSolve(c);
                 c.Airborne = false; c.UpFrames = 0; c.AirDownFrames = 0;
                 c.HaveFwd = false; c.TurnSpeed = 0f; c.Turning = 0f;
                 c.ExactHoldY[0] = c.ExactHoldY[1] = float.NaN;
@@ -892,7 +1015,6 @@ internal sealed unsafe partial class FootIk : IDisposable
         c.SpeedWeight = 1f - LegIk.SmoothStep(StandSpeed, WalkSpeed, c.Speed);
         c.Moving = walking ? LegIk.SmoothStep(StandSpeed, WalkSpeed, c.Speed) : 0f;
 
-        c.Steps = smoother?.Ensure(o);
 
         var ch = (CsCharacter*)o;
         var m = ch->Mode;
@@ -901,7 +1023,7 @@ internal sealed unsafe partial class FootIk : IDisposable
         // 腾空判定：游戏的 Jumping/InFlight 标记之外，再补一条"连续两帧向上抬升"。
         // 上台阶只跳一帧就被下一帧的持平打断，不会误判；真正起跳会持续上升多帧。
         // 一旦判为腾空：本帧立刻暂停 IK 并把视觉下压清零（不能等弹簧慢慢衰减，否则跳跃被按在地上）。
-        c.UpFrames = yUp > 0.025f ? c.UpFrames + 1 : 0;
+        c.UpFrames = yUp > AirUp ? c.UpFrames + 1 : 0;
         if (jumping || (o == player && playerAloft) || c.UpFrames >= 2)
         {
             c.Airborne = true;
@@ -909,7 +1031,7 @@ internal sealed unsafe partial class FootIk : IDisposable
         }
         else if (c.Airborne)
         {
-            c.AirDownFrames = yUp <= 0.015f ? c.AirDownFrames + 1 : 0;
+            c.AirDownFrames = yUp <= AirDown ? c.AirDownFrames + 1 : 0;
         }
         var airborne = c.Airborne;
         var eligible = (m == CharacterModes.Normal || m == CharacterModes.Carrying || m == CharacterModes.AnimLock || emote)
@@ -984,7 +1106,7 @@ internal sealed unsafe partial class FootIk : IDisposable
             // 旧实现 miss 时 continue，RayAge 也不再增长，于是缓存旧值看起来和刚命中一模一样。
             c.RayTryAge[i]++;
             if (c.RayDone[i]) c.RayAge[i]++;
-            if (!c.RayDone[i] || dh > 0.015f || dy > 0.01f || c.RayAge[i] > 30 || c.RayTryAge[i] > 30)
+            if (!c.RayDone[i] || dh > RayRecheckDh || dy > RayRecheckDy || c.RayAge[i] > RayMaxAge || c.RayTryAge[i] > RayMaxAge)
             {
                 c.RayTryAge[i] = 0;
                 // 根点（i=0）用原版长度（根平面语义不变）；脚（i≥1）用加长射线去够低处平台（悬空脚吸脚用）
@@ -1001,14 +1123,14 @@ internal sealed unsafe partial class FootIk : IDisposable
                 // 人几乎没挪、身体高度也没变，读数却跳了 25 cm 以上：多半是射线擦到了台阶立面、
                 // 树根、箱子边缘。直接吃下去会让脚掌在一两帧里突然翘一下 —— 这是"手感毛刺"的
                 // 主要来源。先沿用上一帧，等真的走到新地方再接受。连续 8 次都这样就认账。
-                if (RayFilter && c.RayDone[i] && dh < 0.05f && dy < 0.01f && c.RayRejects[i] < 8
-                    && float.IsFinite(raw) && float.IsFinite(c.Ground[i]) && MathF.Abs(raw - c.Ground[i]) > 0.25f)
+                if (RayFilter && c.RayDone[i] && dh < 0.05f && dy < 0.01f && c.RayRejects[i] < OutlierMaxFrames
+                    && float.IsFinite(raw) && float.IsFinite(c.Ground[i]) && MathF.Abs(raw - c.Ground[i]) > OutlierThreshold)
                 {
                     c.RayRejects[i]++;
                     Outliers++;
                     continue;               // 连 RayAt 都不更新，下一帧原样再试
                 }
-                if (c.RayRejects[i] > 0 && MathF.Abs(raw - c.Ground[i]) <= 0.25f) c.RayRejects[i] = 0;
+                if (c.RayRejects[i] > 0 && MathF.Abs(raw - c.Ground[i]) <= OutlierThreshold) c.RayRejects[i] = 0;
                 c.RayGround[i] = raw;
                 c.RayNormal[i] = nrm;
                 c.RayAt[i] = new Vector3(p.X, pos.Y, p.Z);
@@ -1143,8 +1265,8 @@ internal sealed unsafe partial class FootIk : IDisposable
         if (airborne)
         {
             c.Plan.Reset();
+            ResetSolve(c);
             c.VisualDrop = 0f;
-            if (c.Steps != null) c.Steps.IkDrop = 0f;
         }
 
         // 诊断固定盯本地玩家：others 开启时，字典最后一个 NPC 会把全局 Last* 覆盖掉，
@@ -1218,11 +1340,11 @@ internal sealed unsafe partial class FootIk : IDisposable
         var movedSq = dx * dx + dz * dz;
         if (groundMeshValid)
         {
-            // 移动/高度变化时每 4 帧刷新；原地不动降到每 30 帧（约 0.5 s）刷新一次，降低场景遍历开销。
-            var interval = (movedSq > 0.03f * 0.03f || dy > 0.03f) ? 4 : 30;
-            if (!force && movedSq <= 0.30f * 0.30f && dy <= 0.20f && age < interval) return;
+            // 移动/高度变化时每 MeshMoveFrames 帧刷新；原地不动降到每 MeshIdleFrames 帧刷新一次，降低场景遍历开销。
+            var interval = (movedSq > MeshTinyMove * MeshTinyMove || dy > MeshTinyHeight) ? MeshMoveFrames : MeshIdleFrames;
+            if (!force && movedSq <= MeshMoveDist * MeshMoveDist && dy <= MeshHeightDist && age < interval) return;
         }
-        else if (frame - groundMeshFailedFrame < 15) return;
+        else if (frame - groundMeshFailedFrame < MeshFailCooldown) return;
 
         var min = new Vector3(pos.X - MeshHalf, pos.Y - 2.45f, pos.Z - MeshHalf);
         var max = new Vector3(pos.X + MeshHalf, pos.Y + 1.25f, pos.Z + MeshHalf);
@@ -1297,6 +1419,9 @@ internal sealed unsafe partial class FootIk : IDisposable
         normal = Vector3.UnitY;
         hits = 0;
         var tris = groundTris.AsSpan(0, groundTriCount);
+        // 平台切换的计数阈值按当前「进入占比 / 放弃占比」实时换算（默认 5/12 与 3/12）。
+        var enterCount = Math.Clamp((int)(FootSamples * FootEnterShare) + 1, 1, FootSamples);
+        var releaseCount = Math.Clamp((int)(FootSamples * FootReleaseShare) + 1, 0, enterCount);
 
         var fx = toe.X - ankle.X;
         var fz = toe.Z - ankle.Z;
@@ -1362,7 +1487,7 @@ internal sealed unsafe partial class FootIk : IDisposable
                 // 平缓/平台面：只允许很小的起伏，任何台阶都不会跨相邻点合并；
                 // 斜坡面（法线明显倾斜）：按坡面高差放宽到约 49°，保证斜坡 12 点连成同一张坡面。
                 var sloped = MathF.Min(sN[i].Y, sN[j].Y) < 0.985f;
-                var maxDy = sloped ? 0.02f + 1.15f * dh : 0.025f + 0.10f * dh;
+                var maxDy = sloped ? 0.02f + SlopeJoinFactor * dh : 0.025f + FlatJoinFactor * dh;
                 if (MathF.Abs(sY[i] - sY[j]) > maxDy) continue;
                 var ri = FindRoot(parent, i);
                 var rj = FindRoot(parent, j);
@@ -1421,11 +1546,11 @@ internal sealed unsafe partial class FootIk : IDisposable
             if (yj > yi) { var t = order[i]; order[i] = order[j]; order[j] = t; }
         }
 
-        var prevFresh = c.ExactHoldFrame[f] >= frame - 6 && float.IsFinite(c.ExactHoldY[f]);
+        var prevFresh = c.ExactHoldFrame[f] >= frame - ExactHoldFrames && float.IsFinite(c.ExactHoldY[f]);
         var prev = -1;
         if (prevFresh)
         {
-            var bestD = 0.12f;
+            var bestD = ExactHoldMatch;
             for (var k = 0; k < nc; k++)
             {
                 var ci = order[k];
@@ -1438,7 +1563,7 @@ internal sealed unsafe partial class FootIk : IDisposable
         int pick;
         if (prev >= 0)
         {
-            if (cCount[prev] >= FootReleaseCount)
+            if (cCount[prev] >= releaseCount)
             {
                 // 当前平台仍占 ≥ 25%（未低于 20% 的放弃线）：保持；
                 // 只有当另一平台接触 ≥ 40% 且份额超过当前平台时才切过去（并列时取更高的平台）。
@@ -1447,7 +1572,7 @@ internal sealed unsafe partial class FootIk : IDisposable
                 for (var k = 0; k < nc; k++)
                 {
                     var ci = order[k];
-                    if (ci == prev || cCount[ci] < FootEnterCount) continue;
+                    if (ci == prev || cCount[ci] < enterCount) continue;
                     var ciMean = cSumY[ci] / cCount[ci];
                     if (cCount[ci] < cCount[prev]) continue;
                     if (cCount[ci] == cCount[prev] && ciMean <= prevMean + 0.03f) continue;
@@ -1505,7 +1630,7 @@ internal sealed unsafe partial class FootIk : IDisposable
         float PlaneY(float x, float z)
         {
             var y = planeCy - (nn.X * (x - planeCx) + nn.Z * (z - planeCz)) / nn.Y;
-            return Math.Clamp(y, planeCy - 0.25f, planeCy + 0.25f);
+            return Math.Clamp(y, planeCy - PlaneClamp, planeCy + PlaneClamp);
         }
         heelY = PlaneY(ankle.X, ankle.Z);
         toeY = PlaneY(toe.X, toe.Z);
@@ -1596,8 +1721,8 @@ internal sealed unsafe partial class FootIk : IDisposable
             if (o == null || (nint)o != key || o->EntityId != c.EntityId) continue;
             if (!c.Eligible && c.Plan.W <= 0f && c.Plan.Drop == 0f)
             {
+                ResetSolve(c);
                 c.VisualDrop = 0f;
-                if (c.Steps != null) c.Steps.IkDrop = 0f;
                 continue;
             }
             SolveCalls++;
@@ -1605,19 +1730,7 @@ internal sealed unsafe partial class FootIk : IDisposable
             if (o == player)
             {
                 LastDrawOffset = o->DrawOffset.Y;
-                LastVisualHave = smoother != null && smoother.LastLandingHit && MathF.Abs(c.VisualDrop) > 1e-4f;
-                if (c.Steps != null)
-                {
-                    LastVisualBase = c.Steps.Base;
-                    LastVisualWritten = c.Steps.Written + c.VisualDrop;
-                    LastOffsetApplied = c.Steps.Applied + c.VisualDrop;
-                    LastOffsetWritten = c.Steps.Written + c.VisualDrop;
-                    if (smoother != null)
-                    {
-                        LastSubmittedY = smoother.LastSubmittedY;
-                        LastOffsetApplied = c.Steps.X + smoother.LastExtra;
-                    }
-                }
+                LastVisualHave = MathF.Abs(c.VisualDrop) > 1e-4f;
             }
         }
     }
@@ -1748,7 +1861,7 @@ internal sealed unsafe partial class FootIk : IDisposable
            $"⑤权重>0 {PlanActive} → ⑥修正量够大 {ShiftSignificant} → ⑦写骨头 {WroteBones}" +
            (forceLeft > 0 ? $"｜强制测试中：{forceNote ?? "…"}" : "") +
            (Hooked && FrameCalls == 0
-               ? "｜⚠ 钩子一次都没被调用：这条函数没在调用链上，试 /lwlite ik addr 0xD486A（0.7.x 用过、实测会走到）"
+               ? "｜⚠ 钩子一次都没被调用：这条函数没在调用链上，试 /slk addr 0xD486A（0.7.x 用过、实测会走到）"
                : "");
 
     /// <summary>
@@ -1771,13 +1884,8 @@ internal sealed unsafe partial class FootIk : IDisposable
                + "｜权重 " + LastW.ToString("0.00")
                + "｜修正 左" + M(LastShiftL, 1000f) + " 右" + M(LastShiftR, 1000f) + " mm"
                + "｜下压 " + M(LastDrop, 1000f) + " mm（目标 " + M(LastDropTarget, 1000f) + "）"
-               + "\n躯干写入 Step=" + LastStepHookReady + "｜IkDrop " + M(LastStepIkDrop, 1000f)
-               + "｜Applied " + M(LastOffsetApplied, 1000f)
-               + "｜落地提交 " + M(LastSubmittedY, 1000f) + "｜字段 " + M(LastDrawOffset, 1000f)
-               + "｜Base " + M(LastOffsetBase, 1000f) + "｜Written " + M(LastOffsetWritten, 1000f)
-               + "｜提交-基线 " + M(LastSubmittedY - LastOffsetBase, 1000f) + " mm"
-               + "\n本地视觉下沉=" + LastVisualHave + "｜VisualBase " + M(LastVisualBase, 1000f)
-               + "｜VisualWritten " + M(LastVisualWritten, 1000f) + "（只经落地函数提交，不改 Position）"
+               + "\n骨盆姿势下沉 " + M(LastDrop, 1000f) + " mm（写入 waist 局部平移，同帧补偿踝目标）"
+               + "｜DrawOffset " + M(LastDrawOffset, 1000f)
                + "\n精确网格 " + (LastMeshValid
                     ? $"True｜三角 {LastMeshTris}｜刷新 {LastMeshMs:0.00} ms｜缓存 {LastMeshAge} 帧｜序号 {LastMeshSeq}"
                     : "False（回退射线）")
@@ -1789,42 +1897,144 @@ internal sealed unsafe partial class FootIk : IDisposable
     }
 
 
+    private static void ResetSolve(Chara c)
+    {
+        c.Corr[0] = c.Corr[1] = 0f;
+        c.CorrV[0] = c.CorrV[1] = 0f;
+        c.Easing = false;
+        c.EditCount = 0;
+        for (var i = 0; i < 10; i++) c.Residual[i] = Quaternion.Identity;
+    }
+
+    private static void EditPut(Chara c, int bone, Quaternion rot, bool move = false, Vector3 trans = default)
+    {
+        if (bone < 1) return;
+        for (var k = 0; k < c.EditCount; k++)
+        {
+            if (c.EditBone[k] != bone) continue;
+            c.EditRot[k] = rot;
+            if (move) { c.EditMove[k] = true; c.EditTrans[k] = trans; }
+            return;
+        }
+        if (c.EditCount >= c.EditBone.Length) return;
+        var n = c.EditCount++;
+        c.EditBone[n] = bone;
+        c.EditRot[n] = rot;
+        c.EditMove[n] = move;
+        c.EditTrans[n] = trans;
+    }
+
+    private static bool EditFind(Chara c, int bone, out int at)
+    {
+        for (var k = 0; k < c.EditCount; k++)
+        {
+            if (c.EditBone[k] != bone) continue;
+            at = k;
+            return true;
+        }
+        at = -1;
+        return false;
+    }
+
+    private static void SetBasis(Chara c, hkQsTransformf* lp, int slot, int bone)
+    {
+        c.BasisBone[slot] = bone >= 1 ? bone : -1;
+        c.BasisRot[slot] = bone >= 1 ? Q(lp[bone].Rotation) : Quaternion.Identity;
+    }
+
+    /// <summary>Convert a cumulative model-space rotation into the joint's local rotation (Kinesis TerrainRig.Turn).</summary>
+    private static void TurnEdit(Chara c, BoneMap map, hkQsTransformf* mp, int slot, int bone, Quaternion cumulative, Quaternion delta)
+    {
+        if (bone < 1 || slot < 0 || slot >= 10) return;
+        var parents = map.Parents;
+        if (parents.Length != map.Count || bone >= parents.Length) return;
+        var par = parents[bone];
+        if (par < 0 || par >= map.Count) return;
+        var parentR = Q(mp[par].Rotation);
+        var modelR = Q(mp[bone].Rotation);
+        var local = Quaternion.Normalize(Quaternion.Conjugate(cumulative * parentR) * delta * modelR);
+        EditPut(c, bone, local);
+    }
+
+    /// <summary>Limit only the IK residual in the joint's own frame; authored animation angular velocity passes through.</summary>
+    private void EaseCorrections(Chara c, float dt, float mv)
+    {
+        if (!c.Easing && mv < 0.3f) return;
+        var pending = false;
+        for (var f = 0; f < 2; f++)
+        {
+            for (var i = 0; i < 5; i++)
+            {
+                var slot = f * 5 + i;
+                var j = c.BasisBone[slot];
+                if (j < 1) continue;
+                var basis = c.BasisRot[slot];
+                var has = EditFind(c, j, out var at);
+                var goal = has ? Quaternion.Normalize(Quaternion.Conjugate(basis) * c.EditRot[at]) : Quaternion.Identity;
+                ref var old = ref c.Residual[slot];
+                if (!c.Easing) old = Quaternion.Identity;
+                var dot = Math.Clamp(MathF.Abs(Quaternion.Dot(old, goal)), 0f, 1f);
+                var radians = dot < 0.999999f ? 2f * MathF.Acos(dot) : 0f;
+                var max = (i == 1 ? ResidualKnee : i == 0 ? ResidualThigh : ResidualFoot) * dt;
+                if (radians > max)
+                {
+                    goal = Quaternion.Normalize(Quaternion.Slerp(old, goal, max / radians));
+                    var nb = Quaternion.Normalize(basis * goal);
+                    if (has) c.EditRot[at] = nb;
+                    else EditPut(c, j, nb);
+                    pending = true;
+                }
+                old = goal;
+            }
+        }
+        c.Easing = pending || mv >= 0.3f;
+    }
     private void Solve(GameObject* o, Chara c, float dt)
     {
-        var prevVisual = float.IsFinite(c.VisualDrop) ? c.VisualDrop : 0f;
-        c.VisualDrop = 0f;
+        c.EditCount = 0;
         if (!TryPose(o, out var skel, out var pose, out var map, out _))
         {
             c.Plan.Reset();
-            if (c.Steps != null) c.Steps.IkDrop = 0f;
+            ResetSolve(c);
+            c.VisualDrop = 0f;
             return;
         }
         var t = skel->Transform;
         var sy = t.Scale.Y;
         if (!(sy > 0.05f && sy < 20f)) return;
 
-        // 关键：用 Havok 自己的"已同步的模型空间姿势"作为解算起点
+        // Sync both local and model pose first; write back through local pose channels once per bone.
+        var local = pose->GetSyncedPoseLocalSpace();
         var model = pose->GetSyncedPoseModelSpace();
-        if (model == null || model->Data == null || model->Length < map!.Count) return;
+        if (local == null || local->Data == null || local->Length < map!.Count) { c.Plan.Reset(); ResetSolve(c); return; }
+        if (model == null || model->Data == null || model->Length < map.Count) return;
+        var lp = local->Data;
         var mp = model->Data;
 
         Span<Vector3> H = stackalloc Vector3[2], K = stackalloc Vector3[2], A = stackalloc Vector3[2], Tt = stackalloc Vector3[2];
-        Span<Quaternion> footRot = stackalloc Quaternion[2];
         for (var f = 0; f < 2; f++)
         {
             H[f] = V(mp[map.Thigh[f]].Translation);
             K[f] = V(mp[map.Knee[f]].Translation);
             A[f] = V(mp[map.Foot[f]].Translation);
             Tt[f] = V(mp[map.Toe[f]].Translation);
-            footRot[f] = Q(mp[map.Foot[f]].Rotation);
             if (!float.IsFinite(H[f].X + H[f].Y + H[f].Z + K[f].X + K[f].Y + K[f].Z
                              + A[f].X + A[f].Y + A[f].Z + Tt[f].X + Tt[f].Y + Tt[f].Z)) return;
         }
 
+        // Capture original local rotations (basis for Turn and residual easing).
+        for (var f = 0; f < 2; f++)
+        {
+            var slot = f * 5;
+            SetBasis(c, lp, slot + 0, map.Thigh[f]);
+            SetBasis(c, lp, slot + 1, map.Knee[f]);
+            SetBasis(c, lp, slot + 2, map.Foot[f]);
+            SetBasis(c, lp, slot + 3, map.SkirtF[f]);
+            SetBasis(c, lp, slot + 4, map.SkirtS[f]);
+        }
+
         var legW = map.LegLength * sy;
         Span<FootPlan.Foot> feetIn = stackalloc FootPlan.Foot[2];
-        // 原地转身（无位移）也算在动：否则转身动画脚踝抬高时，原版 Up 门会把 IK 权重清零，
-        // 看起来就是"原地转圈时 IK 检测不到"。位移量单独用 InPlace 传给 FootPlan 做钉脚锁。
         var mv = MathF.Max(c.Moving, c.Turning);
 
         for (var f = 0; f < 2; f++)
@@ -1842,13 +2052,11 @@ internal sealed unsafe partial class FootIk : IDisposable
 
             var gh = c.Ground[1 + f * 2];
             var gt = c.Ground[2 + f * 2];
-            // 单脚高台支撑保护：原始射线仍照常显示，规划输入把较高脚钉回游戏逻辑平面。
             if (LowGround && c.RootFallback && f == c.SupportPinned)
             {
                 gh = c.RootGround;
                 gt = c.RootGround;
             }
-            // 诊断：只抬高"左脚底下的地面"这个输入值，后面所有逻辑一行不改
             if (f == 0 && DebugLift != 0f && float.IsFinite(gh)) gh += DebugLift;
             var hw = ToWorld(skel, H[f]);
             var l1 = Vector3.Distance(H[f], K[f]) * sy;
@@ -1883,10 +2091,11 @@ internal sealed unsafe partial class FootIk : IDisposable
             RootGrounded = !c.RootFallback,
             GRootSeen = RootSeen ? c.GroundSeen : float.NaN,
             Roll = RollStrength,
-            X = c.Steps?.X ?? 0f,
-            Applied = (c.Steps?.Applied ?? 0f) + prevVisual,
-            MaxLift = 0.65f * legW,
-            MaxDrop = 0.4f * legW,
+            // 台阶平滑已拆出（Slk 不包含 Steps）：X / Applied 恒为 0。
+            X = 0f,
+            Applied = 0f,
+            MaxLift = MaxLiftFactor * legW,
+            MaxDrop = MaxDropFactor * legW,
             Dt = dt,
             L = feetIn[0],
             R = feetIn[1],
@@ -1894,10 +2103,10 @@ internal sealed unsafe partial class FootIk : IDisposable
         c.Plan.Response = Response;
         c.Plan.LowGround = LowGround;
         c.Plan.LowReachTime = LowReachTime;
+        c.Plan.Tune = planTuning;
         c.Plan.Update(inp, out var plan);
-        c.VisualDrop = c.Plan.Drop;
-        // IK 下压改由 FootIk 自己写本地视觉偏移，不再依赖 StepSmoother 是否成功建状态。
-        if (c.Steps != null) c.Steps.IkDrop = 0f;
+        var poseShift = float.IsFinite(c.Plan.Drop) ? c.Plan.Drop : 0f;
+        c.VisualDrop = poseShift;
         if (o == player)
         {
             LastShiftL = plan.ShiftL;
@@ -1907,70 +2116,109 @@ internal sealed unsafe partial class FootIk : IDisposable
             LastDropSpec = c.Plan.DropNote();
             LastW = c.Plan.W;
             LastDrawOffset = o->DrawOffset.Y;
-            LastStepHookReady = c.Steps != null;
-            if (c.Steps != null)
-            {
-                LastOffsetBase = c.Steps.Base;
-                LastOffsetWritten = c.Steps.Written;
-                LastOffsetApplied = c.Steps.Applied;
-                LastStepIkDrop = c.Steps.IkDrop;
-                LastStepX = c.Steps.X;
-                LastStepHave = c.Steps.Have;
-            }
         }
         if (c.Plan.W > 0f) PlanActive++;
         if (mv > 0.5f && c.Plan.W > 0.5f) walkingNow++;
         if (-c.Plan.Drop > largestDrop) largestDrop = -c.Plan.Drop;
 
-        var any = false;
+        // Pelvis drops in the same frame: add the world-vertical shift to the waist local translation.
+        // World -> model units (/ sy), then model -> parent local space (conj(parentR), divide parent scale).
+        if (map.Waist > 0 && MathF.Abs(poseShift) > 0.0001f && map.Parents.Length == map.Count && map.Waist < map.Count)
+        {
+            var parent = map.Parents[map.Waist];
+            if (parent >= 0 && parent < map.Count)
+            {
+                var wLocal = lp[map.Waist];
+                var pR = Q(mp[parent].Rotation);
+                var ps = mp[parent].Scale;
+                var psx = MathF.Abs(ps.X) > 1e-4f ? ps.X : 1f;
+                var psy = MathF.Abs(ps.Y) > 1e-4f ? ps.Y : 1f;
+                var psz = MathF.Abs(ps.Z) > 1e-4f ? ps.Z : 1f;
+                var d = Vector3.Transform(Vector3.UnitY * (poseShift / sy), Quaternion.Conjugate(pR));
+                var wPos = V(wLocal.Translation) + new Vector3(d.X / psx, d.Y / psy, d.Z / psz);
+                EditPut(c, map.Waist, Q(wLocal.Rotation), true, wPos);
+            }
+        }
+
+        var waistR = map.Waist > 0 && map.Waist < map.Count ? Q(mp[map.Waist].Rotation) : Quaternion.Identity;
+
         for (var f = 0; f < 2; f++)
         {
-            var shift = f == 0 ? plan.ShiftL : plan.ShiftR;
+            var rawShift = f == 0 ? plan.ShiftL : plan.ShiftR;
             var pitch = f == 0 ? plan.PitchL : plan.PitchR;
             var side = f == 0 ? plan.SideL : plan.SideR;
-            // 非有限值一律不许进解算器：NaN 会把 LegIk 推向"目标贴髋"的兜底分支
-            if (!float.IsFinite(shift) || !float.IsFinite(pitch) || !float.IsFinite(side)) continue;
-            if (MathF.Abs(shift) < 0.002f && MathF.Abs(pitch) < 0.002f && MathF.Abs(side) < 0.003f) continue;
-            ShiftSignificant++;
+            if (!float.IsFinite(rawShift) || !float.IsFinite(pitch) || !float.IsFinite(side)) continue;
             if (DebugBoost > 1f)
             {
-                shift *= DebugBoost;
+                rawShift *= DebugBoost;
                 pitch *= DebugBoost;
                 side *= DebugBoost;
             }
 
+            // Kinesis-style ankle correction spring: avoids folding a knee by a whole step in one frame.
+            LegIk.Spring(ref c.Corr[f], ref c.CorrV[f], rawShift, 4.74f / AnkleSpring, dt);
+            var shift = c.Corr[f];
+            if (MathF.Abs(shift) < MinShift && MathF.Abs(pitch) < MinPitch && MathF.Abs(side) < MinSide) continue;
+            ShiftSignificant++;
+
             var fwd = Tt[f] - A[f];
             fwd.Y = 0f;
             var target = A[f] + new Vector3(0f, shift / sy, 0f);
-            if (!LegIk.Solve(H[f], K[f], A[f], target, map.Forward, out var q1, out var q2, out _, out _, SoftKnee)) continue;
+            // Knee direction: use the animated bend plane when well defined, else the waist facing.
+            var axis = A[f] - H[f];
+            var leg = K[f] - H[f];
+            var bend = leg - axis * (Vector3.Dot(leg, axis) / MathF.Max(axis.LengthSquared(), 1e-7f));
+            var facing = bend.LengthSquared() > 0.0004f ? Vector3.Normalize(bend) : Vector3.Transform(map.Forward, waistR);
+            if (!LegIk.Solve(H[f], K[f], A[f], target, facing, out var q1, out var q2, out _, out _, SoftKnee)) continue;
 
-            // 写回：走 Havok 的传播接口，thigh → knee → foot 依次"叠加"增量旋转。
-            // 不能直接赋值 —— 那样会丢掉动画原本的相对旋转，腿会僵成一根棍。
-            var th = pose->AccessBoneModelSpace(map.Thigh[f], hkaPose.PropagateOrNot.Propagate);
-            if (th == null) continue;
-            SetRot(th, q1 * Q(th->Rotation));
-
-            var kn = pose->AccessBoneModelSpace(map.Knee[f], hkaPose.PropagateOrNot.Propagate);
-            if (kn != null) SetRot(kn, q2 * Q(kn->Rotation));
-
-            var ft = pose->AccessBoneModelSpace(map.Foot[f], hkaPose.PropagateOrNot.Propagate);
-            if (ft != null) SetRot(ft, LegIk.Tilt(fwd, pitch, side) * footRot[f]);
-
-            // 裙子跟着大腿转一点，免得腿动了布不动
+            var total = q2 * q1;
+            TurnEdit(c, map, mp, f * 5 + 0, map.Thigh[f], Quaternion.Identity, q1);
+            TurnEdit(c, map, mp, f * 5 + 1, map.Knee[f], q1, total);
+            TurnEdit(c, map, mp, f * 5 + 2, map.Foot[f], total, LegIk.Tilt(fwd, pitch, side));
             if (skirtFollow > 0f && MathF.Abs(q1.W) < 0.9997f)
             {
-                FollowSkirt(pose, map.SkirtF[f], q1, skirtFollow);
-                FollowSkirt(pose, map.SkirtS[f], q1, skirtFollow * 0.5f);
+                TurnEdit(c, map, mp, f * 5 + 3, map.SkirtF[f], Quaternion.Identity, Quaternion.Slerp(Quaternion.Identity, q1, skirtFollow));
+                TurnEdit(c, map, mp, f * 5 + 4, map.SkirtS[f], Quaternion.Identity, Quaternion.Slerp(Quaternion.Identity, q1, skirtFollow * SkirtSecond));
             }
-
-            any = true;
             if (MathF.Abs(shift) > largestLift) largestLift = MathF.Abs(shift);
         }
-        if (!any) return;
+
+        EaseCorrections(c, dt, mv);
+        if (c.EditCount == 0) return;
+
+        // Validate the whole batch before touching the pose (Kinesis PoseEdits.Valid).
+        for (var k = 0; k < c.EditCount; k++)
+        {
+            var q = c.EditRot[k];
+            var l2 = q.LengthSquared();
+            if (!(l2 > 0.999f && l2 < 1.001f) || !float.IsFinite(q.X + q.Y + q.Z + q.W)) { c.EditCount = 0; return; }
+            if (c.EditMove[k] && !(c.EditTrans[k].LengthSquared() < 4f)) { c.EditCount = 0; return; }
+        }
+
+        var wrote = false;
+        for (var k = 0; k < c.EditCount; k++)
+        {
+            var idx = c.EditBone[k];
+            if (idx < 1 || idx >= map.Count) continue;
+            var bone = pose->AccessBoneLocalSpace(idx);
+            if (bone == null) continue;
+            var q = Quaternion.Normalize(c.EditRot[k]);
+            bone->Rotation.X = q.X;
+            bone->Rotation.Y = q.Y;
+            bone->Rotation.Z = q.Z;
+            bone->Rotation.W = q.W;
+            if (c.EditMove[k])
+            {
+                var tr = c.EditTrans[k];
+                bone->Translation.X = tr.X;
+                bone->Translation.Y = tr.Y;
+                bone->Translation.Z = tr.Z;
+            }
+            wrote = true;
+        }
+        if (!wrote) return;
         WroteBones++;
 
-        // 模型空间改完，必须让 Havok 回算局部空间，否则下一帧重新推导就把我们的改动抹掉
-        pose->GetSyncedPoseLocalSpace();
         var after = pose->GetSyncedPoseModelSpace();
         adjusting++;
         Solved++;
@@ -1984,21 +2232,12 @@ internal sealed unsafe partial class FootIk : IDisposable
         }
     }
 
-    private static void FollowSkirt(hkaPose* pose, int bone, Quaternion thigh, float share)
-    {
-        if (bone < 0 || share <= 0f) return;
-        var t = pose->AccessBoneModelSpace(bone, hkaPose.PropagateOrNot.Propagate);
-        if (t == null) return;
-        SetRot(t, Quaternion.Slerp(Quaternion.Identity, thigh, share) * Q(t->Rotation));
-    }
-
     // ── 收尾与诊断 ────────────────────────────────────────────────────────────
 
     private void ReleaseLocked()
     {
         foreach (var (_, c) in chars)
         {
-            if (c.Steps != null) c.Steps.IkDrop = 0f;
             c.VisualDrop = 0f;
         }
         chars.Clear();
@@ -2009,7 +2248,7 @@ internal sealed unsafe partial class FootIk : IDisposable
     public void Release()
     {
         try { lock (gate) ReleaseLocked(); }
-        catch (Exception ex) { Plugin.Log.Error(ex, "[LWLite] 足部IK: 释放失败"); }
+        catch (Exception ex) { Plugin.Log.Error(ex, "[Slk] 足部IK: 释放失败"); }
     }
 
     /// <summary>给 SetDrawOffset 钩子读：这个对象当前要额外下压多少米（本地视觉偏移）。</summary>
@@ -2030,7 +2269,7 @@ internal sealed unsafe partial class FootIk : IDisposable
     {
         active = false;
         Release();
-        try { hook?.Disable(); } catch (Exception ex) { Plugin.Log.Error(ex, "[LWLite] 足部IK: 关闭钩子失败"); }
+        try { hook?.Disable(); } catch (Exception ex) { Plugin.Log.Error(ex, "[Slk] 足部IK: 关闭钩子失败"); }
         try { hook?.Dispose(); } catch { }
         hook = null;
     }

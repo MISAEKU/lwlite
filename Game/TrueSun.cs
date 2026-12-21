@@ -104,8 +104,10 @@ internal sealed unsafe class TrueSun : IDisposable
     private bool hasCover;
     private double lastLiftTime;
 
-    /// <summary>角度差超过这个值就直接贴过去（换区域 / 天气突变 / GPose），不做滑行。</summary>
-    public const float SnapDegrees = 8f;
+    /// <summary>角度差超过这个值就直接贴过去（换区域 / 天气突变 / GPose），不做滑行。开发版可调，默认 8。</summary>
+    public float SnapDegrees = 8f;
+    /// <summary>天气云量缓动时间常数（秒）。开发版可调，默认 8。</summary>
+    public float CloudEaseSeconds = 8f;
 
     // 滑行状态
     private Vector3 smoothToward;
@@ -249,7 +251,7 @@ internal sealed unsafe class TrueSun : IDisposable
         }
         else
         {
-            coverEased += (raw - coverEased) * (1f - MathF.Exp(-(float)dt / OvercastLift.CloudEaseSeconds));
+            coverEased += (raw - coverEased) * (1f - MathF.Exp(-(float)dt / MathF.Max(CloudEaseSeconds, 0.05f)));
         }
         if (!float.IsFinite(coverEased)) coverEased = 0f;
         Cover = coverEased;

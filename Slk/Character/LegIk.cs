@@ -1,7 +1,7 @@
 using System;
 using System.Numerics;
 
-namespace LightwardenLite.Character;
+namespace Slk.Character;
 
 /// <summary>
 /// 两骨腿部解析解（大腿 / 膝 / 踝）与四元数小工具。
@@ -33,8 +33,15 @@ internal static class LegIk
         return Quaternion.Normalize(new Quaternion(c / s, s * 0.5f));
     }
 
+    // ── 开发版实时调参（默认 = 0.9.0.0 写死值；由 FootIk.Configure 每帧写入） ──
     /// <summary>软化解算的起始比例。</summary>
-    public const float SoftFrom = 0.975f;
+    public static float SoftFrom = 0.975f;
+    /// <summary>可达上限比例（× 腿长）。原写死 0.9995。</summary>
+    public static float MaxReachRatio = 0.9995f;
+    /// <summary>最小可达余量（× 腿长）。原写死 0.002。</summary>
+    public static float MinReachMargin = 0.002f;
+    /// <summary>膝盖朝前偏置（× 大腿长）。原写死 0.15。</summary>
+    public static float KneeForward = 0.15f;
 
     /// <summary>模型空间的两骨 IK：H=髋 K=膝 A=当前踝 T=目标踝 fwd=角色朝向。</summary>
     public static bool Solve(Vector3 H, Vector3 K, Vector3 A, Vector3 T, Vector3 fwd,
@@ -53,16 +60,17 @@ internal static class LegIk
         var ahn = ah / ahl;
         var d = T - H;
         var dl = d.Length();
-        var maxR = (l1 + l2) * 0.9995f;
-        var minR = MathF.Abs(l1 - l2) + 0.002f * (l1 + l2);
+        var maxR = (l1 + l2) * Math.Clamp(MaxReachRatio, 0.9f, 0.99999f);
+        var minR = MathF.Abs(l1 - l2) + Math.Clamp(MinReachMargin, 0f, 0.05f) * (l1 + l2);
         // 目标点含 NaN/Inf 时 dl 也是 NaN。原来下一句 !(dl > 1e-6f) 对 NaN 为真，会掉进
         // "目标跟髋重合"的兜底：踝被拉到离髋 minR（几毫米）处 → 整条腿折成一团吸附到身上。
         // 目标无效就该拒绝解算，而不是拿一个假的近点凑合。
         if (!float.IsFinite(dl)) return false;
+        var softFrom = Math.Clamp(SoftFrom, 0.9f, 0.9995f);
         if (!(dl > 1e-6f)) { d = ahn; dl = 1f; T = H + ahn * minR; dl = minR; clamped = true; }
-        else if (soft && dl > MathF.Max(SoftFrom * (l1 + l2), ahl) && MathF.Max(SoftFrom * (l1 + l2), ahl) < maxR - 1e-5f)
+        else if (soft && dl > MathF.Max(softFrom * (l1 + l2), ahl) && MathF.Max(softFrom * (l1 + l2), ahl) < maxR - 1e-5f)
         {
-            var s = MathF.Max(SoftFrom * (l1 + l2), ahl);
+            var s = MathF.Max(softFrom * (l1 + l2), ahl);
             var room = maxR - s;
             var eased = s + room * (1f - MathF.Exp(-(dl - s) / room));
             clamped = dl > maxR;
@@ -79,7 +87,7 @@ internal static class LegIk
             var fpn = fp / fpl;
             var back = Vector3.Dot(kp, fpn);
             if (back < 0f) kp -= fpn * back;
-            var need = 0.15f * l1 - kp.Length();
+            var need = Math.Clamp(KneeForward, 0f, 0.6f) * l1 - kp.Length();
             if (need > 0f) kp += fpn * need;
         }
         if (kp.Length() < 1e-4f) kp = Vector3.Cross(ahn, MathF.Abs(ahn.X) < 0.9f ? Vector3.UnitX : Vector3.UnitY);

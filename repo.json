@@ -1,24 +1,48 @@
 [
-  {
-    "Author": "S.Ae",
-    "Name": "Lightwarden Lite",
-    "InternalName": "LightwardenLite",
-    "AssemblyVersion": "0.8.16.0",
-    "Punchline": "真实太阳方向 + 足部 IK：按 Lightwarden 插件源码重写，只写游戏自己的状态",
-    "Description": "按 Lightwarden 的 Dalamud 插件源码（AGPL v3）重做两个功能：① 真实太阳方向——钩游戏的环境交接函数，把光照方向改写成指向天空中看得见的太阳，于是阴影终于跟着太阳走、斜阳下有长影子；② 足部 IK——在游戏 anim.update 钩子里做两骨解析解，脚踩在台阶、斜坡、楼梯上。只读写游戏自己的状态，不接管任何像素，也不依赖 ReShade。",
-    "RepoUrl": "https://github.com/MISAEKU/lwlite",
-    "Tags": [
-      "lighting",
-      "graphics"
-    ],
-    "ApplicableVersion": "any",
-    "DalamudApiLevel": 15,
-    "LoadRequiredState": 0,
-    "LoadSync": false,
-    "AcceptsFeedback": false,
-    "DownloadLinkInstall": "https://cdn.jsdelivr.net/gh/MISAEKU/lwlite@v0.8.16.0/dist/LightwardenLite.zip",
-    "DownloadLinkUpdate": "https://cdn.jsdelivr.net/gh/MISAEKU/lwlite@v0.8.16.0/dist/LightwardenLite.zip",
-    "DownloadLinkTesting": "https://cdn.jsdelivr.net/gh/MISAEKU/lwlite@v0.8.16.0/dist/LightwardenLite.zip",
-    "LastUpdate": 1797681175
-  }
+    {
+        "Author":  "S.Ae",
+        "Name":  "lwlite",
+        "InternalName":  "LightwardenLite",
+        "AssemblyVersion":  "0.10.0.0",
+        "Punchline":  "True sun direction and sun shadow map size. No add-on required.",
+        "Description":  "lwlite: true sun direction (with overcast/dusk lift) and sun shadow map size. Writes only game state, no add-on, no pixels. Foot IK moved to the standalone Slk plugin; step smoothing removed.",
+        "Changelog":  "0.10.0.0 Split: foot IK moved out into the standalone Slk plugin; step smoothing removed. lwlite now keeps only true sun direction and sun shadow map size. Config v16.",
+        "RepoUrl":  "https://github.com/MISAEKU/lwlite",
+        "Tags":  [
+                     "lighting",
+                     "graphics"
+                 ],
+        "ApplicableVersion":  "any",
+        "DalamudApiLevel":  15,
+        "LoadRequiredState":  0,
+        "LoadSync":  false,
+        "AcceptsFeedback":  false,
+        "DownloadLinkInstall":  "https://cdn.jsdelivr.net/gh/MISAEKU/lwlite@v0.10.0.0/dist/LightwardenLite.zip",
+        "DownloadLinkUpdate":  "https://cdn.jsdelivr.net/gh/MISAEKU/lwlite@v0.10.0.0/dist/LightwardenLite.zip",
+        "DownloadLinkTesting":  "https://cdn.jsdelivr.net/gh/MISAEKU/lwlite@v0.10.0.0/dist/LightwardenLite.zip",
+        "LastUpdate":  1797887121
+    },
+    {
+        "Author":  "S.Ae",
+        "Name":  "Slk",
+        "InternalName":  "Slk",
+        "AssemblyVersion":  "0.10.0.0",
+        "Punchline":  "Foot IK split out of lwlite, with a live developer tuning panel.",
+        "Description":  "Slk: standalone foot IK (split from lwlite): local pose write-back, same-frame pelvis drop, ankle correction spring, analytic 2-bone leg IK and exact collision mesh. Developer build with a live-tunable parameter panel (/slk).",
+        "Changelog":  "0.10.0.0 First standalone release: foot IK split out of lwlite 0.9.x, with the developer live-tuning panel (IK sliders). Step smoothing removed.",
+        "RepoUrl":  "https://github.com/MISAEKU/lwlite",
+        "Tags":  [
+                     "graphics",
+                     "other"
+                 ],
+        "ApplicableVersion":  "any",
+        "DalamudApiLevel":  15,
+        "LoadRequiredState":  0,
+        "LoadSync":  false,
+        "AcceptsFeedback":  false,
+        "DownloadLinkInstall":  "https://cdn.jsdelivr.net/gh/MISAEKU/lwlite@v0.10.0.0/dist/Slk.zip",
+        "DownloadLinkUpdate":  "https://cdn.jsdelivr.net/gh/MISAEKU/lwlite@v0.10.0.0/dist/Slk.zip",
+        "DownloadLinkTesting":  "https://cdn.jsdelivr.net/gh/MISAEKU/lwlite@v0.10.0.0/dist/Slk.zip",
+        "LastUpdate":  1797887121
+    }
 ]

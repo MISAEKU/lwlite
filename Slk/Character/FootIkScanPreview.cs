@@ -3,7 +3,7 @@ using System.Numerics;
 using Dalamud.Bindings.ImGui;
 using Dalamud.Plugin.Services;
 
-namespace LightwardenLite.Character;
+namespace Slk.Character;
 
 /// <summary>
 /// 足部 IK 的游戏内扫描预览：
@@ -251,12 +251,11 @@ internal sealed unsafe partial class FootIk
             previewMeshValid
                 ? $"三角 {previewTriCount}｜刷新 {previewMeshMs:0.00} ms｜序号 {previewMeshSeq}｜脚 左{(previewFootOk[0] ? previewFootHits[0] + "点" : "射线")} 右{(previewFootOk[1] ? previewFootHits[1] + "点" : "射线")}"
                 : $"命中 {scanHits}/{scanPoints.Length}｜根兜底 {LastRootFallback}｜支撑 {(LastSupportPinned < 0 ? "无" : LastSupportPinned == 0 ? "左" : "右")}");
-        var actualDrop = LastSubmittedY - LastOffsetBase;
-        var dropCol = MathF.Abs(actualDrop - LastDrop) > 0.05f ? Pack(1f, 0.3f, 0.3f, 1f) : Pack(0.3f, 1f, 0.45f, 1f);
+        var dropCol = Pack(0.3f, 1f, 0.45f, 1f);
         dl.AddText(new Vector2(x0 + 10f, y0 + 71f), dropCol,
-            $"躯干 规划 {Mm(LastDrop)} / 实际 {Mm(actualDrop)} mm｜根兜底 {LastRootFallback}｜支撑 {(LastSupportPinned < 0 ? "无" : LastSupportPinned == 0 ? "左" : "右")}");
+            $"骨盆姿势下沉 {Mm(LastDrop)} mm（waist 平移）｜根兜底 {LastRootFallback}｜支撑 {(LastSupportPinned < 0 ? "无" : LastSupportPinned == 0 ? "左" : "右")}");
         dl.AddText(new Vector2(x0 + 10f, y0 + 92f), Pack(0.8f, 0.85f, 0.9f, 1f),
-            "/lwlite ik scan off  关闭预览｜/lwlite ik exact off  关精确网格");
+            "/slk scan off  关闭预览｜/slk exact off  关精确网格");
     }
 
     private bool ProjectQuad(IGameGui gameGui, int i0, int i1, int i2, int i3, out Vector2 p0, out Vector2 p1, out Vector2 p2, out Vector2 p3)

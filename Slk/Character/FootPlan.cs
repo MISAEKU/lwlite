@@ -1,7 +1,7 @@
 using System;
 using System.Numerics;
 
-namespace LightwardenLite.Character;
+namespace Slk.Character;
 
 /// <summary>
 /// 一个角色每帧的落脚规划。
@@ -32,6 +32,51 @@ internal sealed class FootPlan
     public const float SeenUnderMax = 0.25f;
     public const float WalkDropShare = 0.4f;
 
+    /// <summary>开发版实时调参：时间常数 / 角度上限 / 门限（默认值 = 本类 0.9.0.0 常量）。</summary>
+    public struct Tuning
+    {
+        public float WeightTime, PlantTime, PlantTimeMoving;
+        public float LevelSettle, LevelSettleMoving, LevelJump;
+        public float PitchSettle, PitchSettleMoving, DropSettle;
+        public float StanceSlow, StanceFast, SpeedFastLo, SpeedFastHi;
+        public float MaxPitchDeg, MaxPitchExactDeg, MaxRollDeg, SideMax;
+        public float SeenUnderMax, WalkDropShare, StandGate, DropClampFactor, FoldFloor;
+        public float UpGateLo, UpGateHi, WalkUpLo, WalkUpHi;
+
+        public static Tuning Default => new()
+        {
+            WeightTime = FootPlan.WeightTime,
+            PlantTime = FootPlan.PlantTime,
+            PlantTimeMoving = FootPlan.PlantTimeMoving,
+            LevelSettle = FootPlan.LevelSettle,
+            LevelSettleMoving = FootPlan.LevelSettleMoving,
+            LevelJump = FootPlan.LevelJump,
+            PitchSettle = FootPlan.PitchSettle,
+            PitchSettleMoving = FootPlan.PitchSettleMoving,
+            DropSettle = FootPlan.DropSettle,
+            StanceSlow = FootPlan.StanceSlow,
+            StanceFast = FootPlan.StanceFast,
+            SpeedFastLo = 0.5f,
+            SpeedFastHi = 3.0f,
+            MaxPitchDeg = 25f,
+            MaxPitchExactDeg = 43f,
+            MaxRollDeg = 15f,
+            SideMax = FootPlan.SideMax,
+            SeenUnderMax = FootPlan.SeenUnderMax,
+            WalkDropShare = FootPlan.WalkDropShare,
+            StandGate = 0.05f,
+            DropClampFactor = 1.5f,
+            FoldFloor = 0.03f,
+            UpGateLo = 0.10f,
+            UpGateHi = 0.18f,
+            WalkUpLo = 0.25f,
+            WalkUpHi = 0.40f,
+        };
+    }
+
+    /// <summary>本实例当前使用的调参组；FootIk.Solve 每帧从配置拷贝进来。</summary>
+    public Tuning Tune = Tuning.Default;
+
     /// <summary>整体权重（0=完全不接管，1=完全接管）。</summary>
     public float W;
 
@@ -45,13 +90,13 @@ internal sealed class FootPlan
     /// <summary>
     /// 实验：低点判定（0.8.17.0）。打开后：
     ///   ① 脚趾射线探到的地面比脚后跟**低**很多时（原来只认高点、低处直接无视），脚掌朝低点俯下去（最大 25°）；
-    ///   ② 踩实的脚其地面本身低于根平面时，即使两只脚都在低处，也允许身体下压（Drop → DrawOffset.Y）去够
+    ///   ② 踩实的脚其地面本身低于根平面时，即使两只脚都在低处，也允许身体下压（Drop → waist 姿势下沉）去够
     ///      （原来必须至少一只脚还踩在根平面 ±5 cm 内才沉）；
     ///   ③ 下压上限统一为 max(MaxDrop, MaxLift)（0.8.22.0 起不再有可把下沉关掉的比例开关）；
     ///   ④ 悬空脚：站定时某只脚底下的地面低于根平面（超过 1.5×MaxDrop 的旧弃权线也照做），身体下压额度
     ///      放宽到 MaxLift、这只脚按"低处地面 + 站立踝高"的绝对位置伸腿去够，另一只脚用 +shift 屈膝钉在原地；
     ///      权重不再被原版那对对称 Up 门（表情/蹲姿用）判掉，按 <see cref="LowReachTime"/> 平滑"吸"过去。
-    ///      Drop 只写视觉偏移 DrawOffset.Y，不改 Position —— 游戏里"站在高处"的状态不变。
+    ///      Drop 写进 waist 骨局部平移（姿势层，同帧生效），脚踝目标同时把 Drop 补偿掉；不改 Position。
     /// 下压量本身仍然受 MaxLift / 脚踝位移的既有上限约束；只沉身体视觉偏移，不动 Position。
     /// </summary>
     public bool LowGround;
@@ -146,21 +191,23 @@ internal sealed class FootPlan
     }
 
     /// <summary>一只脚相对根节点地面要抬多少、要俯仰多少。</summary>
-    public static void Ground(in Foot f, float gRoot, out float raise, out float pitch, bool lowGround = false, float lowDropMin = 0.35f,
-                              bool allowToeTakeover = true)
+    public void Ground(in Foot f, float gRoot, out float raise, out float pitch, bool lowGround = false, float lowDropMin = 0.35f,
+                       bool allowToeTakeover = true)
     {
         raise = f.GHeel - gRoot;
         pitch = 0f;
         if (!(f.Span > 0.04f) || !float.IsFinite(f.GToe)) return;
         var rise = f.GToe - f.GHeel;
+        var maxPitch = Math.Clamp(Tune.MaxPitchDeg, 1f, 80f) * (MathF.PI / 180f);
+        var maxPitchExact = Math.Clamp(Tune.MaxPitchExactDeg, 1f, 80f) * (MathF.PI / 180f);
         if (f.Exact)
         {
             // 精确网格：GHeel/GToe 来自同一张支撑平面，rise/span 就是真实坡度，直接按坡面俯仰（不触发跨平台接管）。
-            pitch = Math.Clamp(MathF.Atan2(rise, f.Span), -MaxPitchExact, MaxPitchExact);
+            pitch = Math.Clamp(MathF.Atan2(rise, f.Span), -maxPitchExact, maxPitchExact);
             return;
         }
-        var slopeMax = f.Span * MathF.Tan(MaxPitch) + 0.02f;
-        if (MathF.Abs(rise) <= slopeMax) pitch = Math.Clamp(MathF.Atan2(rise, f.Span), -MaxPitch, MaxPitch);
+        var slopeMax = f.Span * MathF.Tan(maxPitch) + 0.02f;
+        if (MathF.Abs(rise) <= slopeMax) pitch = Math.Clamp(MathF.Atan2(rise, f.Span), -maxPitch, maxPitch);
         else if (rise > 0f) raise = f.GToe - gRoot;
         else if (lowGround)
         {
@@ -175,7 +222,7 @@ internal sealed class FootPlan
                 raise = toeBelow;
                 pitch = 0f;
             }
-            else pitch = -MaxPitch;
+            else pitch = -maxPitch;
         }
     }
 
@@ -186,10 +233,10 @@ internal sealed class FootPlan
         var rk = float.IsFinite(Response) ? Math.Clamp(Response, 0.25f, 4f) : 1f;
         var mv = inp.Eligible && float.IsFinite(inp.Moving) ? Math.Clamp(inp.Moving, 0f, 1f) : 0f;
         var wTarget = inp.Eligible ? Math.Clamp(MathF.Max(inp.SpeedWeight, mv), 0f, 1f) : 0f;
-        W = LegIk.Approach(W, wTarget, dt * rk / WeightTime);
-        var omegaL0 = 4.74f * rk / (LevelSettle + (LevelSettleMoving - LevelSettle) * mv);
-        var omegaP = 4.74f * rk / (PitchSettle + (PitchSettleMoving - PitchSettle) * mv);
-        var plantTime = (PlantTime + (PlantTimeMoving - PlantTime) * mv) / rk;
+        W = LegIk.Approach(W, wTarget, dt * rk / MathF.Max(Tune.WeightTime, 0.005f));
+        var omegaL0 = 4.74f * rk / MathF.Max(Tune.LevelSettle + (Tune.LevelSettleMoving - Tune.LevelSettle) * mv, 0.005f);
+        var omegaP = 4.74f * rk / MathF.Max(Tune.PitchSettle + (Tune.PitchSettleMoving - Tune.PitchSettle) * mv, 0.005f);
+        var plantTime = MathF.Max(Tune.PlantTime + (Tune.PlantTimeMoving - Tune.PlantTime) * mv, 0.005f) / rk;
         var dRoot = float.IsFinite(RootRaw) && float.IsFinite(inp.GRoot) ? inp.GRoot - RootRaw : 0f;
         if (float.IsFinite(inp.GRoot)) RootRaw = inp.GRoot;
         Span<float> raise = stackalloc float[2];
@@ -227,7 +274,7 @@ internal sealed class FootPlan
             // 走动 / 原地转身时低平台那只脚就会直接插进地里。摆腿回收由上面的权重门负责，不靠这里削补偿。
             upCorr[f] = low[f] && legW > 0f ? -ft.Up * legW : 0f;
             var minReach = ft.MinReach > 1e-4f && float.IsFinite(ft.MinReach) ? ft.MinReach : 0.123f * legW;
-            foldCap[f] = legW > 0f ? MathF.Max(0.03f * legW, inp.MaxLift - minReach) : inp.MaxLift;
+            foldCap[f] = legW > 0f ? MathF.Max(MathF.Max(Tune.FoldFloor, 0f) * legW, inp.MaxLift - minReach) : inp.MaxLift;
             var plantedTarget = 0f;
             var followTarget = 0f;
             if (ok[f])
@@ -243,7 +290,7 @@ internal sealed class FootPlan
                     var gate = 1f;
                     if (mv > 0f)
                     {
-                        var footFast = float.IsFinite(ft.Speed) ? LegIk.SmoothStep(StanceSlow, StanceFast, MathF.Abs(ft.Speed)) : 0f;
+                        var footFast = float.IsFinite(ft.Speed) ? LegIk.SmoothStep(Tune.StanceSlow, Tune.StanceFast, MathF.Abs(ft.Speed)) : 0f;
                         var lifted = LegIk.SmoothStep(0.12f, 0.30f, ft.Up);
                         gate = 1f - (deep[f] ? 0.70f : 0.85f) * footFast * lifted * mv;
                     }
@@ -252,9 +299,9 @@ internal sealed class FootPlan
                 }
                 else
                 {
-                    var stand = (1f - LegIk.SmoothStep(0.10f, 0.18f, ft.Up)) * (1f - LegIk.SmoothStep(0.10f, 0.18f, -ft.Up));
-                    var walk = (float.IsFinite(ft.Speed) ? 1f - LegIk.SmoothStep(StanceSlow, StanceFast, ft.Speed) : stand)
-                               * (1f - LegIk.SmoothStep(0.25f, 0.4f, MathF.Abs(ft.Up)));
+                    var stand = (1f - LegIk.SmoothStep(Tune.UpGateLo, Tune.UpGateHi, ft.Up)) * (1f - LegIk.SmoothStep(Tune.UpGateLo, Tune.UpGateHi, -ft.Up));
+                    var walk = (float.IsFinite(ft.Speed) ? 1f - LegIk.SmoothStep(Tune.StanceSlow, Tune.StanceFast, ft.Speed) : stand)
+                               * (1f - LegIk.SmoothStep(Tune.WalkUpLo, Tune.WalkUpHi, MathF.Abs(ft.Up)));
                     plantedTarget = stand + (walk - stand) * mv;
                     followTarget = stand + (1f - stand) * mv;
                 }
@@ -267,7 +314,7 @@ internal sealed class FootPlan
                 }
                 // 原版的"太深就放弃接管"对 deep 脚改为由它自己伸腿去够（落点由 LegIk 夹到可达范围）
                 var rel = (Started[f] ? Level[f] - inp.GRoot : raise[f]) - inp.X;
-                if (rel > inp.MaxLift || (rel < -1.5f * inp.MaxDrop && !deep[f])) { plantedTarget = 0f; followTarget = 0f; }
+                if (rel > inp.MaxLift || (rel < -Tune.DropClampFactor * inp.MaxDrop && !deep[f])) { plantedTarget = 0f; followTarget = 0f; }
             }
             var ftTime = deep[f] ? reachTime : plantTime;
             Planted[f] = LegIk.Approach(Planted[f], plantedTarget, dt / ftTime);
@@ -275,7 +322,7 @@ internal sealed class FootPlan
             if (ok[f])
             {
                 var level = inp.GRoot + raise[f];
-                var side = float.IsFinite(ft.Side) && inp.Roll > 0f ? Math.Clamp(ft.Side, -SideMax, SideMax) : 0f;
+                var side = float.IsFinite(ft.Side) && inp.Roll > 0f ? Math.Clamp(ft.Side, -Tune.SideMax, Tune.SideMax) : 0f;
                 if (!Started[f])
                 {
                     LevelRaw[f] = level; Off[f] = 0f; OffV[f] = 0f;
@@ -287,12 +334,12 @@ internal sealed class FootPlan
                 {
                     var d = level - LevelRaw[f];
                     // 根节点自己的地面跳了 → 那是整块地在动，不当作"脚要追"，把误差吸收掉
-                    if (MathF.Abs(d) > LevelJump && MathF.Abs(d - dRoot) > LevelJump) Off[f] -= d;
+                    if (MathF.Abs(d) > Tune.LevelJump && MathF.Abs(d - dRoot) > Tune.LevelJump) Off[f] -= d;
                     var omegaL = omegaL0;
                     if (mv > 0f)
                     {
-                        var fast = float.IsFinite(ft.Speed) ? LegIk.SmoothStep(0.5f, 3.0f, ft.Speed) : 1f;
-                        var settle = (LevelSettle + (LevelSettleMoving * (0.35f + 0.65f * fast) - LevelSettle) * mv) / rk;
+                        var fast = float.IsFinite(ft.Speed) ? LegIk.SmoothStep(Tune.SpeedFastLo, Tune.SpeedFastHi, ft.Speed) : 1f;
+                        var settle = MathF.Max(Tune.LevelSettle + (Tune.LevelSettleMoving * (0.35f + 0.65f * fast) - Tune.LevelSettle) * mv, 0.005f) / rk;
                         omegaL = 4.74f / settle;
                     }
                     LegIk.Spring(ref Off[f], ref OffV[f], 0f, omegaL, dt);
@@ -367,14 +414,14 @@ internal sealed class FootPlan
                     walkTarget = anyLeg ? MathF.Min(walkTarget, t) : t;
                     anyLeg = true;
                 }
-                walkTarget = Math.Clamp(MathF.Min(0f, walkTarget), -inp.MaxDrop * WalkDropShare, 0f);
+                walkTarget = Math.Clamp(MathF.Min(0f, walkTarget), -inp.MaxDrop * Tune.WalkDropShare, 0f);
             }
             if (any || mv > 0f)
             {
                 var reach = any ? Math.Clamp(MathF.Min(0f, minRel), -inp.MaxDrop, 0f) : 0f;
                 var seenUnder = float.IsFinite(inp.GRootSeen) && float.IsFinite(inp.GRoot)
-                    ? Math.Clamp(inp.GRootSeen - inp.GRoot, -SeenUnderMax, 0f) : 0f;
-                var standGate = any && maxRel - seenUnder > -0.05f;
+                    ? Math.Clamp(inp.GRootSeen - inp.GRoot, -Tune.SeenUnderMax, 0f) : 0f;
+                var standGate = any && maxRel - seenUnder > -Tune.StandGate;
                 dropTarget = ((standGate ? reach : 0f) * (1f - mv) + walkTarget * mv) * W;
             }
         }
@@ -448,7 +495,7 @@ internal sealed class FootPlan
             dropTarget = DropActive ? -MathF.Min(DropHold, dropCap) * W : 0f;
         }
 
-        LegIk.Spring(ref Drop, ref DropV, dropTarget, 4.74f * rk / DropSettle, dt);
+        LegIk.Spring(ref Drop, ref DropV, dropTarget, 4.74f * rk / MathF.Max(Tune.DropSettle, 0.005f), dt);
         Drop = Math.Clamp(Drop, -dropCap, 0f);
         if (Drop > -1e-4f && MathF.Abs(DropV) < 1e-3f && dropTarget == 0f) { Drop = 0f; DropV = 0f; }
         o.DropTarget = dropTarget;
@@ -463,17 +510,21 @@ internal sealed class FootPlan
             {
                 // 悬空脚（deep）：下限放到腿长之外一点 —— 够不着时解算器自己夹到 maxR（腿伸直指向落点），
                 // 够得着就正好踩在平台上；普通脚维持原版的 1.5×MaxDrop 上限。
-                var lo = -inp.MaxDrop * 1.5f;
+                var lo = -inp.MaxDrop * Tune.DropClampFactor;
                 if (deep[f])
                 {
                     var legLen = f == 0 ? inp.L.LegLen : inp.R.LegLen;
                     if (!(legLen > 0.05f) || !float.IsFinite(legLen)) legLen = inp.MaxDrop * 2.5f;
-                    lo = -MathF.Max(inp.MaxDrop * 1.5f, legLen * 1.1f);
+                    lo = -MathF.Max(inp.MaxDrop * Tune.DropClampFactor, legLen * 1.1f);
                 }
                 var hi = MathF.Min(inp.MaxLift, foldCap[f]);
-                shift = Math.Clamp(Level[f] - inp.GRoot - inp.Applied + upCorr[f], lo, hi) * w;
+                // Kinesis 式姿势骨盆下沉：Drop 是本帧即将写进 waist 局部位移的下沉量。
+                // 目标踝必须把它当前这一帧的下沉一起补偿掉，否则会慢一帧、看起来脚被身体带进地里。
+                var poseApplied = inp.Applied + Drop;
+                shift = Math.Clamp(Level[f] - inp.GRoot - poseApplied + upCorr[f], lo, hi) * w;
                 p = PitchS[f] * w;
-                r = Math.Clamp(SideS[f] * Math.Clamp(inp.Roll, 0f, 1f) * w, -MathF.Tan(MaxRoll), MathF.Tan(MaxRoll));
+                var maxRollRad = Math.Clamp(Tune.MaxRollDeg, 0f, 80f) * (MathF.PI / 180f);
+                r = Math.Clamp(SideS[f] * Math.Clamp(inp.Roll, 0f, 1f) * w, -MathF.Tan(maxRollRad), MathF.Tan(maxRollRad));
                 // 只要有任何一个输入是 NaN（比如根地面这一帧没读到），Math.Clamp 会把 NaN 原样放出来。
                 // 修正量非有限就这一帧不动，绝不让 NaN 流到骨骼解算里。
                 if (!float.IsFinite(shift)) shift = 0f;
