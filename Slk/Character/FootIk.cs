@@ -33,8 +33,8 @@ namespace Slk.Character;
 ///   ③ **缺了落脚状态机。** 见 <see cref="FootPlan"/>。
 ///
 /// 相对原版删掉的部分：屏幕空间深度查询（FeetBridge/GroundCache，要 ReShade 插件端配合）、
-/// 过场动画专用通道（FootIkCut）、高精度地面烘焙（WorldGround）、台阶平滑（StepSmoother）。
-/// 剩下的纯靠游戏自己的碰撞体射线（<c>BGCollisionModule.RaycastMaterialFilter</c>），不依赖任何外部程序。
+/// 过场动画专用通道（FootIkCut）。高精度地面烘焙（Kinesis WorldGround）已在 0.10.3 移植进
+/// <see cref="WorldGround"/>：碰撞射线之外再用场景可视模型取真实踏面，楼梯才不会被当成斜坡。
 /// </summary>
 internal sealed unsafe partial class FootIk : IDisposable
 {
@@ -181,6 +181,8 @@ internal sealed unsafe partial class FootIk : IDisposable
     internal float OutlierThreshold = 0.25f;
     internal int OutlierMaxFrames = 8;
     internal float AirUp = 0.025f, AirDown = 0.015f;
+    /// <summary>根射线读数低于身体多少米才算「脚离地」（区分上坡的 Y 上升与真起跳）。</summary>
+    private const float AirGap = 0.06f;
 
     // 精确网格调参
     private float MeshHalf = 1.5f;
@@ -280,6 +282,22 @@ internal sealed unsafe partial class FootIk : IDisposable
         t.WalkUpLo = Math.Clamp(d.WalkUpLo, 0f, 1.2f);
         t.WalkUpHi = MathF.Max(t.WalkUpLo + 0.005f, Math.Clamp(d.WalkUpHi, 0.01f, 1.5f));
         planTuning = t;
+
+        // ── Kinesis 精确踩台阶层（StairFoot / StepState / 步态时钟） ──
+        StairTune.MaxStep = Math.Clamp(d.StairMaxStep, 0.2f, 1.5f);
+        StairTune.Settle = Math.Clamp(d.StairSettle, 0.05f, 1f);
+        StairTune.ScanInterval = Math.Clamp(d.StairScanInterval, 0.02f, 0.5f);
+        StairTune.PinPad = Math.Clamp(d.StairPinPad, 0.002f, 0.08f);
+        StairTune.SwingPad = Math.Clamp(d.StairSwingPad, 0f, StairTune.PinPad);
+        StairTune.LiftPad = MathF.Max(StairTune.PinPad + 0.004f, Math.Clamp(d.StairLiftPad, 0.01f, 0.2f));
+        StairTune.GroundLo = Math.Clamp(d.StairGroundLo, 0.002f, 0.2f);
+        StairTune.GroundHi = MathF.Max(StairTune.GroundLo + 0.005f, Math.Clamp(d.StairGroundHi, 0.01f, 0.4f));
+        StairTune.AnchorLimit = Math.Clamp(d.StairAnchorLimit, 0f, 0.2f);
+        StairTune.PelvisTime = Math.Clamp(d.StairPelvisTime, 0.03f, 1f);
+        StairTune.PelvisClear = Math.Clamp(d.StairPelvisClear, 0f, 0.15f);
+        StairTune.WalkPeriod = Math.Clamp(d.StairWalkPeriod, 0.4f, 2f);
+        StairTune.RunPeriod = Math.Clamp(d.StairRunPeriod, 0.25f, 1.5f);
+        StairModels = d.StairModels;
     }
 
     private volatile bool active;
@@ -369,6 +387,29 @@ internal sealed unsafe partial class FootIk : IDisposable
     public bool LastExactFootR { get; private set; }
     public int LastExactHitsL { get; private set; }
     public int LastExactHitsR { get; private set; }
+    public float LastStair { get; private set; }
+    public float LastFlight { get; private set; }
+    public float LastGrade { get; private set; }
+    public float LastPelvis { get; private set; }
+    public bool LastPinnedL { get; private set; }
+    public bool LastPinnedR { get; private set; }
+    public float LastPadL { get; private set; } = float.NaN;
+    public float LastPadR { get; private set; } = float.NaN;
+    public float LastGrounded { get; private set; } = 1f;
+    public int LastStepPlants { get; private set; }
+    public int LastStepPredictions { get; private set; }
+    /// <summary>Solve 里最终喂给 FootPlan / StairFoot 的脚底高度（模型踏面替换后）：左/右 脚跟、脚趾。</summary>
+    public float LastTreadHeelL { get; private set; } = float.NaN;
+    public float LastTreadToeL { get; private set; } = float.NaN;
+    public float LastTreadHeelR { get; private set; } = float.NaN;
+    public float LastTreadToeR { get; private set; } = float.NaN;
+    /// <summary>融合读数每端的来源位：bit0 左跟、bit1 左趾、bit2 右跟、bit3 右趾；1 = 模型踏面，0 = 旧碰撞层。</summary>
+    public int LastSrcBits { get; private set; }
+    /// <summary>腿够不着目标踝（LegIk 被夹到最大可达距离）与差多少（米）。</summary>
+    public bool LastReachClampL { get; private set; }
+    public bool LastReachClampR { get; private set; }
+    public float LastReachGapL { get; private set; }
+    public float LastReachGapR { get; private set; }
 
     private int forceLeft;
     private string? forceNote;
@@ -380,6 +421,26 @@ internal sealed unsafe partial class FootIk : IDisposable
     internal bool RootSeen;
     /// <summary>实验：低点判定（脚底地面低于根平面时也落脚、并把身体压低跟着沉）。</summary>
     internal bool LowGround;
+    /// <summary>Kinesis 精确踩台阶层（StepState 路径平滑 + StairFoot 逐脚钉踏面/预测下一级）。</summary>
+    internal bool StairsOn = true;
+    /// <summary>
+    /// Kinesis <c>TerrainOptions.Models</c>：用场景可视模型（WorldGround）替换碰撞读数。
+    /// 游戏的楼梯碰撞是一条平滑斜坡，真正的踏面/立面只存在于 BgPart 模型网格里；关掉就退回「踩假斜坡」。
+    /// </summary>
+    internal bool StairModels = true;
+    /// <summary>玩家所在地图（WorldGround 换图时清缓存用）。</summary>
+    internal ushort Territory;
+    private WorldGround? world;
+    private IDataManager? worldData;
+    private readonly List<Vector3> worldPoints = new();
+    private int worldUses;
+    /// <summary>模型地面状态（诊断）：Off / Reading / Ready…</summary>
+    public string LastWorldStatus { get; private set; } = "未挂接";
+    public int LastWorldPieces { get; private set; }
+    public int LastWorldParts { get; private set; }
+    public int LastWorldWaiting { get; private set; }
+    /// <summary>本帧探针里被模型高度替换掉的碰撞读数次数（&gt;0 说明真在用可视踏面）。</summary>
+    public int LastWorldUses { get; private set; }
     /// <summary>实验：悬空脚（深低点）被吸到下方地面的时间常数（秒）。</summary>
     internal float LowReachTime = 0.25f;
 
@@ -522,12 +583,37 @@ internal sealed unsafe partial class FootIk : IDisposable
         public bool HavePrevAt;
         public readonly Vector3[] FootW = new Vector3[2];
         public readonly float[] FootSpeed = { float.NaN, float.NaN };
+        // 双源融合后的脚底高度（已做站定防抖）与是否已建立基准。
+        public readonly float[] FusedHeel = { float.NaN, float.NaN };
+        public readonly float[] FusedToe = { float.NaN, float.NaN };
+        public readonly bool[] HaveFused = new bool[2];
+        // 站定中值滤波滑窗（每只脚 跟/趾 各 5 帧）：吃掉 1~2 帧尖峰（模型块重建 / 换簇 / 射线擦边）。
+        public const int FuseWindow = 5;
+        public readonly float[] RawHeel = new float[FuseWindow * 2];
+        public readonly float[] RawToe = new float[FuseWindow * 2];
+        public readonly int[] RawAt = new int[2];
+        public readonly int[] RawCount = new int[2];
+        // 上一帧哪些端点用了模型踏面（bit0 左跟 bit1 左趾 bit2 右跟 bit3 右趾）—— 用于模型粘滞与短暂不可用保持。
+        public int ModelBits;
+        public readonly float[] ModelHold = new float[2];
+        public readonly float[] ModelHoldY = { float.NaN, float.NaN };
+        public readonly float[] ModelHoldG = { float.NaN, float.NaN };
+        public readonly Vector2[] ModelHoldXZ = new Vector2[2];
+        // grounded 低通状态（防阈值附近抖动让膝盖一抽一抽）。
+        public float GroundedS = 1f;
+        public bool HaveGrounded;
         public long FootWFrame = -10;
         public bool Wrote;
         public nint WrotePose;
         public int WroteBone;
         public Quaternion WroteRot;
         public long WroteFrame;
+
+        // Kinesis 精确踩台阶层：路径剖面 + 逐脚钉踏面 + 步态时钟 + 骨盆弹簧。
+        public readonly StepState Path = new();
+        public readonly StairFoot[] Stance = { new(), new() };
+        public readonly GaitClock Gait = new();
+        public float Pelvis, PelvisV;
 
         public Chara()
         {
@@ -543,6 +629,13 @@ internal sealed unsafe partial class FootIk : IDisposable
     {
         interop = gameInterop;
         scanner = sigScanner;
+    }
+
+    /// <summary>由 Plugin 在构造时调一次：挂上 Kinesis WorldGround（场景模型地面）。</summary>
+    internal void AttachWorld(IPluginLog log, IDataManager data)
+    {
+        worldData = data;
+        world ??= new WorldGround(log);
     }
 
     private bool EnsureHook()
@@ -850,6 +943,32 @@ internal sealed unsafe partial class FootIk : IDisposable
         return true;
     }
 
+    private static float MoveTowards(float from, float to, float maxStep)
+        => from + Math.Clamp(to - from, -maxStep, maxStep);
+
+    /// <summary>5 个数取中值（滑窗滤波器）：1~2 帧的尖峰不会进入输出。</summary>
+    private static float Median5(float[] buf, int off)
+    {
+        Span<float> a = stackalloc float[5];
+        for (var i = 0; i < 5; i++) a[i] = buf[off + i];
+        for (var i = 1; i < 5; i++)
+        {
+            var v = a[i]; var j = i - 1;
+            while (j >= 0 && a[j] > v) { a[j + 1] = a[j]; j--; }
+            a[j + 1] = v;
+        }
+        return a[2];
+    }
+
+    private static void SeedRaw(Chara c, int f, float gh, float gt)
+    {
+        var off = f * Chara.FuseWindow;
+        var ok = float.IsFinite(gh) && float.IsFinite(gt);
+        for (var i = 0; i < Chara.FuseWindow; i++) { c.RawHeel[off + i] = ok ? gh : float.NaN; c.RawToe[off + i] = ok ? gt : float.NaN; }
+        c.RawAt[f] = 0;
+        c.RawCount[f] = ok ? Chara.FuseWindow : 0;
+    }
+
     private static float SideOf(Vector3 normal, Vector3 heelToToe)
     {
         heelToToe.Y = 0f;
@@ -871,6 +990,54 @@ internal sealed unsafe partial class FootIk : IDisposable
         }
         return float.NaN;
     }
+
+    /// <summary>
+    /// Kinesis <c>ITerrainProbe</c> 的 Slk 实现（对照 Kinesis Adapter/TerrainLayer.cs 的 Actor.Sample）：
+    /// ① 在指定 XZ 从 rootY+RayAbove 向下打 RayLength 的竖直射线 —— 这是游戏的**碰撞面**，
+    ///    在楼梯上它是一条平滑斜坡；
+    /// ② 非根采样点（point != 0）再查 <see cref="WorldGround"/>：从场景 BgPart / 地形 plate 模型网格里
+    ///    取该 XZ 上最高的可站立表面（真实踏面）。当模型高度与碰撞高度差超过 agreement 时以模型为准。
+    /// StepState 的 8 点剖面、下一级踏面预测、脚踝/脚趾的 GHeel/GToe 全部走这里；
+    /// 没有 ② 的话剖面永远只看到斜坡 → StepState 判定「连续斜坡不算楼梯段」直接放弃 → 又变回踩假斜坡。
+    /// </summary>
+    private sealed class Probe : ITerrainProbe
+    {
+        private readonly FootIk ik;
+        public Probe(FootIk ik) { this.ik = ik; }
+        /// <summary>最近一次 Sample 是否被模型高度替换（调用后立刻读）。</summary>
+        public bool Replaced { get; private set; }
+
+        public TerrainHit Sample(int point, Vector3 at, float rootY, float agreement)
+        {
+            Replaced = false;
+            if (!float.IsFinite(at.X + at.Z + rootY)) return new TerrainHit(float.NaN, Vector3.UnitY);
+            var y = ik.Ray(at.X, rootY, at.Z, out var n, ik.RayLength);
+            var w = ik.world;
+            if (point != 0 && ik.StairsOn && ik.StairModels && w != null && float.IsFinite(y)
+                && w.Ground(at.X, at.Z, y, out var h, out var hn))
+            {
+                if (MathF.Abs(h - y) > agreement)
+                {
+                    Replaced = true;
+                    ik.worldUses++;
+                    return new TerrainHit(h, hn);
+                }
+            }
+            return new TerrainHit(y, n);
+        }
+        /// <summary>直接问模型层（不做 agreement 判定）：该 XZ 在碰撞高度附近有没有模型踏面。</summary>
+        public bool ModelAt(float x, float z, float collision, out float height, out Vector3 normal)
+        {
+            height = float.NaN; normal = Vector3.UnitY;
+            var w = ik.world;
+            if (!ik.StairsOn || !ik.StairModels || w == null || !float.IsFinite(x + z + collision)) return false;
+            if (!w.Ground(x, z, collision, out var h, out var hn) || !float.IsFinite(h)) return false;
+            height = h; normal = hn; return true;
+        }
+    }
+
+    private readonly Probe probe;
+    public FootIk() { probe = new Probe(this); }
 
     // ── 每帧：收集角色与地面 ──────────────────────────────────────────────────
 
@@ -896,6 +1063,7 @@ internal sealed unsafe partial class FootIk : IDisposable
         {
             if (active || chars.Count > 0) Release();
             active = false;
+            try { world?.Frame(false, false, 0, worldPoints, worldData!); LastWorldStatus = world?.Status ?? "未挂接"; } catch { }
             return;
         }
 
@@ -914,10 +1082,10 @@ internal sealed unsafe partial class FootIk : IDisposable
                 walkingNow = 0;
 
                 var mgr = GameObjectManager.Instance();
-                if (mgr == null) { ReleaseLocked(); return; }
+                if (mgr == null) { try { world?.Frame(false, false, 0, worldPoints, worldData!); LastWorldStatus = world?.Status ?? "未挂接"; } catch { } ReleaseLocked(); return; }
                 var objects = mgr->Objects.IndexSorted;
                 player = objects.Length > 0 ? objects[0].Value : null;
-                if (player == null) { ReleaseLocked(); return; }
+                if (player == null) { try { world?.Frame(false, false, 0, worldPoints, worldData!); LastWorldStatus = world?.Status ?? "未挂接"; } catch { } ReleaseLocked(); return; }
                 RaysLastFrame = 0;
                 CheckKept(objects);
 
@@ -937,6 +1105,19 @@ internal sealed unsafe partial class FootIk : IDisposable
                     }
                     pick.Sort((a, b) => a.D2.CompareTo(b.D2));
                     for (var i = 0; i < pick.Count && i < MaxOthers; i++) want.Add(pick[i].Key);
+                }
+
+                // Kinesis WorldGround：把角色周围的 BgPart / 地形 plate 模型烘成真实踏面高度场（每帧一次，后台读模型）。
+                worldPoints.Clear();
+                foreach (var key in want) worldPoints.Add(N(((GameObject*)key)->Position));
+                if (world != null && worldData != null)
+                {
+                    try
+                    {
+                        world.Frame(StairsOn && StairModels && worldPoints.Count > 0, true, Territory, worldPoints, worldData);
+                        LastWorldStatus = world.Status; LastWorldPieces = world.Pieces; LastWorldParts = world.Parts; LastWorldWaiting = world.Waiting;
+                    }
+                    catch (Exception ex) { LastWorldStatus = "异常: " + ex.Message; }
                 }
 
                 gone.Clear();
@@ -1023,7 +1204,13 @@ internal sealed unsafe partial class FootIk : IDisposable
         // 腾空判定：游戏的 Jumping/InFlight 标记之外，再补一条"连续两帧向上抬升"。
         // 上台阶只跳一帧就被下一帧的持平打断，不会误判；真正起跳会持续上升多帧。
         // 一旦判为腾空：本帧立刻暂停 IK 并把视觉下压清零（不能等弹簧慢慢衰减，否则跳跃被按在地上）。
-        c.UpFrames = yUp > AirUp ? c.UpFrames + 1 : 0;
+        // 上坡时 Position.Y 每帧都在涨：不能把「在爬坡」当成起跳。只有脚下确实悬空（根射线够不着 / 地面明显低于身体）
+        // 时，连续上升才算腾空；根射线贴着脚底时，Y 上升是地形本身在升（上坡 / 台阶 / 升降台）。
+        var rising = yUp > AirUp;
+        float rootNow = float.NaN;
+        if (rising || c.Airborne) rootNow = Ray(pos.X, pos.Y, pos.Z, out _, RayLength);
+        var onGroundNow = float.IsFinite(rootNow) && pos.Y - rootNow <= AirGap;
+        c.UpFrames = rising && !onGroundNow ? c.UpFrames + 1 : 0;
         if (jumping || (o == player && playerAloft) || c.UpFrames >= 2)
         {
             c.Airborne = true;
@@ -1031,7 +1218,7 @@ internal sealed unsafe partial class FootIk : IDisposable
         }
         else if (c.Airborne)
         {
-            c.AirDownFrames = yUp <= AirDown ? c.AirDownFrames + 1 : 0;
+            c.AirDownFrames = yUp <= AirDown || onGroundNow ? c.AirDownFrames + 1 : 0;
         }
         var airborne = c.Airborne;
         var eligible = (m == CharacterModes.Normal || m == CharacterModes.Carrying || m == CharacterModes.AnimLock || emote)
@@ -1719,7 +1906,8 @@ internal sealed unsafe partial class FootIk : IDisposable
         {
             var o = c.Index < objects.Length ? objects[c.Index].Value : null;
             if (o == null || (nint)o != key || o->EntityId != c.EntityId) continue;
-            if (!c.Eligible && c.Plan.W <= 0f && c.Plan.Drop == 0f)
+            if (!c.Eligible && c.Plan.W <= 0f && c.Plan.Drop == 0f &&
+                c.Path.Weight <= 0f && c.Stance[0].Weight <= 0f && c.Stance[1].Weight <= 0f)
             {
                 ResetSolve(c);
                 c.VisualDrop = 0f;
@@ -1883,9 +2071,24 @@ internal sealed unsafe partial class FootIk : IDisposable
                + "｜踝高比 " + (float.IsFinite(LastUpL) ? LastUpL.ToString("0.000") : "无")
                + "｜权重 " + LastW.ToString("0.00")
                + "｜修正 左" + M(LastShiftL, 1000f) + " 右" + M(LastShiftR, 1000f) + " mm"
+               + "｜够脚 左" + (LastReachClampL ? "差" + M(LastReachGapL, 1000f) + " mm" : "够")
+               + " 右" + (LastReachClampR ? "差" + M(LastReachGapR, 1000f) + " mm" : "够")
                + "｜下压 " + M(LastDrop, 1000f) + " mm（目标 " + M(LastDropTarget, 1000f) + "）"
                + "\n骨盆姿势下沉 " + M(LastDrop, 1000f) + " mm（写入 waist 局部平移，同帧补偿踝目标）"
                + "｜DrawOffset " + M(LastDrawOffset, 1000f)
+               + "\n台阶路径 " + (StairsOn
+                    ? $"X {M(LastStair, 1000f)} mm｜飞越权重 {LastFlight:0.00}｜坡度 {LastGrade:0.00}｜骨盆 {M(LastPelvis, 1000f)} mm｜grounded {LastGrounded:0.00}"
+                    : "关")
+               + "｜脚垫 左" + M(LastPadL, 1000f) + " 右" + M(LastPadR, 1000f) + " mm"
+               + "｜钉踏面 左" + (LastPinnedL ? "是" : "否") + " 右" + (LastPinnedR ? "是" : "否")
+               + "｜踏面钉住 " + LastStepPlants + " 次｜踏面预测 " + LastStepPredictions + " 次"
+               + "\n模型地面 " + (StairsOn && StairModels
+                   ? (LastWorldStatus + "｜附近部件 " + LastWorldParts + "｜已烘踏面块 " + LastWorldPieces + "｜待读 " + LastWorldWaiting + "｜本帧模型替换碰撞 " + LastWorldUses + " 次")
+                   : "关（只用碰撞射线 = 楼梯会被当斜坡）")
+               + "｜融合读数 左跟" + M(LastTreadHeelL, 1000f) + " 左趾" + M(LastTreadToeL, 1000f)
+               + " 右跟" + M(LastTreadHeelR, 1000f) + " 右趾" + M(LastTreadToeR, 1000f) + " mm"
+               + "（来源 左跟" + ((LastSrcBits & 1) != 0 ? "模型" : "碰撞") + " 左趾" + ((LastSrcBits & 2) != 0 ? "模型" : "碰撞")
+               + " 右跟" + ((LastSrcBits & 4) != 0 ? "模型" : "碰撞") + " 右趾" + ((LastSrcBits & 8) != 0 ? "模型" : "碰撞") + "）"
                + "\n精确网格 " + (LastMeshValid
                     ? $"True｜三角 {LastMeshTris}｜刷新 {LastMeshMs:0.00} ms｜缓存 {LastMeshAge} 帧｜序号 {LastMeshSeq}"
                     : "False（回退射线）")
@@ -1904,6 +2107,19 @@ internal sealed unsafe partial class FootIk : IDisposable
         c.Easing = false;
         c.EditCount = 0;
         for (var i = 0; i < 10; i++) c.Residual[i] = Quaternion.Identity;
+        c.Path.Reset();
+        c.Stance[0].Reset();
+        c.Stance[1].Reset();
+        c.Gait.Reset();
+        c.Pelvis = c.PelvisV = 0f;
+        c.HaveFused[0] = c.HaveFused[1] = false;
+        c.ModelBits = 0;
+        c.ModelHold[0] = c.ModelHold[1] = 0f;
+        c.ModelHoldY[0] = c.ModelHoldY[1] = float.NaN;
+        c.ModelHoldG[0] = c.ModelHoldG[1] = float.NaN;
+        c.GroundedS = 1f;
+        c.HaveGrounded = false;
+        for (var f = 0; f < 2; f++) { c.RawAt[f] = 0; c.RawCount[f] = 0; }
     }
 
     private static void EditPut(Chara c, int bone, Quaternion rot, bool move = false, Vector3 trans = default)
@@ -1959,7 +2175,7 @@ internal sealed unsafe partial class FootIk : IDisposable
     /// <summary>Limit only the IK residual in the joint's own frame; authored animation angular velocity passes through.</summary>
     private void EaseCorrections(Chara c, float dt, float mv)
     {
-        if (!c.Easing && mv < 0.3f) return;
+        if (!c.Easing && mv < 0.3f && c.Path.Weight <= 0f) return;
         var pending = false;
         for (var f = 0; f < 2; f++)
         {
@@ -1987,7 +2203,7 @@ internal sealed unsafe partial class FootIk : IDisposable
                 old = goal;
             }
         }
-        c.Easing = pending || mv >= 0.3f;
+        c.Easing = pending || mv >= 0.3f || c.Path.Weight > 0f;
     }
     private void Solve(GameObject* o, Chara c, float dt)
     {
@@ -2035,12 +2251,33 @@ internal sealed unsafe partial class FootIk : IDisposable
 
         var legW = map.LegLength * sy;
         Span<FootPlan.Foot> feetIn = stackalloc FootPlan.Foot[2];
+        Span<Vector3> awS = stackalloc Vector3[2], twS = stackalloc Vector3[2], hwS = stackalloc Vector3[2];
+        Span<float> padS = stackalloc float[2], padGroundS = stackalloc float[2];
         var mv = MathF.Max(c.Moving, c.Turning);
+        // 站定（水平速度很低）：读数走中值滤波 + 模型粘滞；走起来直接跟，避免拖慢上台阶。
+        var calm = c.Speed < 0.35f;
+        var pos = N(o->Position);
+        var external = o->DrawOffset.Y;
+        if (o == player) { worldUses = 0; LastWorldUses = 0; }
 
+        // ── 双源地面仲裁（旧层：缓存射线 + 精确碰撞网格平面；新层：WorldGround 模型踏面 + Kinesis 台阶层）──
+        // 两端（脚跟/脚趾）各自向两层取高度：
+        //   · 旧层值 = c.Ground（精确网格同平面外推，或缓存射线去离群后的读数）—— 平地/斜坡/平台边缘的支撑面最准；
+        //   · 新层值 = probe.Sample（碰撞射线 + WorldGround 模型踏面替换）—— 楼梯上只有模型里才有真踏面。
+        // 仲裁：agree 在平地上 2 cm（模型与碰撞差一点就不动，保留旧层结果），上坡/上台阶压到 0：
+        //   模型与碰撞差 > agree → 该端用模型（真踏面）；否则用旧层。
+        // 同一只脚只认一个来源：一端拿到真踏面、另一端模型没有面（还是旧层的斜面外推）时跟随这一端，
+        //   避免「半边踏面 + 半边假斜坡」把脚拼成斜的。
+        var grade = MathF.Abs(c.Grad.Length());
+        var agree = 0.02f * (1f - LegIk.SmoothStep(0.03f, 0.08f, grade));
+        var modelOn = StairsOn && StairModels && world != null;
+        var srcBits = 0;
         for (var f = 0; f < 2; f++)
         {
             var aw = ToWorld(skel, A[f]);
             var tw = ToWorld(skel, Tt[f]);
+            var hw = ToWorld(skel, H[f]);
+            awS[f] = aw; twS[f] = tw; hwS[f] = hw;
 
             var prevOk = dt > 0f && c.FootWFrame == frame - 1 && float.IsFinite(c.FootW[f].X);
             if (dt > 0f)
@@ -2050,15 +2287,162 @@ internal sealed unsafe partial class FootIk : IDisposable
                 c.FootW[f] = aw;
             }
 
-            var gh = c.Ground[1 + f * 2];
-            var gt = c.Ground[2 + f * 2];
-            if (LowGround && c.RootFallback && f == c.SupportPinned)
+            // 旧层：精确网格平面（ExactFootOk）或缓存射线。
+            var colHeel = c.Ground[1 + f * 2];
+            var colToe = c.Ground[2 + f * 2];
+            var colNrm = c.Normal[1 + f * 2];
+            // 脚垫（动画抬脚量）只用旧层碰撞地面量：动画是照着碰撞地面编的，脚踩实时脚踝≈碰撞地面+站立踝高 → 脚垫≈0；
+            // 模型踏面只决定「脚应该放在哪」，不参与抬脚判定 —— 否则踏面比斜坡高一截时会把踩实误判成抬脚、低一截时又会把抬脚吞掉。
+            var animGround = float.IsFinite(colHeel) ? colHeel : c.RootGround;
+            padS[f] = float.IsFinite(animGround) && float.IsFinite(aw.Y)
+                ? MathF.Max(0f, aw.Y - (animGround + map.StandAnkle * sy)) : float.NaN;
+            // 给 grounded 用的「动画自身抬脚量」：相对根平面量，不掺地形。Kinesis 的 grounded 取自动作混合器的脚垫高度；
+            // 用碰撞地面量在斜坡上会失真：上坡时后脚相对根平面被斜坡垫高，站着的脚也被当成抬起 → grounded 掉到 0，
+            // 每一步有一半时间修正被收回（看起来就是「上坡移动时 IK 没正确生效」）。
+            padGroundS[f] = float.IsFinite(pos.Y) && float.IsFinite(aw.Y)
+                ? MathF.Max(0f, aw.Y - (pos.Y + map.StandAnkle * sy)) : float.NaN;
+            // 旧层否决新层：精确网格判定这只脚 12 个足迹采样全无接触（脚下确实没有东西）→ 至少按「已抬起」处理，
+            // 步态时钟不会误判落地，StairFoot 也不会把它钉在踏面上。
+            if (c.ExactUsed && !c.ExactFootOk[f] && float.IsFinite(padS[f]))
+                padS[f] = MathF.Max(padS[f], StairTune.LiftPad);
+
+            var gh = colHeel;
+            var gt = colToe;
+            var nrm = colNrm;
+            var heelModel = false;
+            var toeModel = false;
+            var heldFoot = false;
+            var slopeOk = false;
+            var prevBits = 0;
+            // 新层：与 Kinesis TerrainPose.Apply 的 heel/toe 采样一致 probe.Sample(1+f*2, 踝, …) / (2+f*2, 趾, …)。
+            if (modelOn)
             {
-                gh = c.RootGround;
-                gt = c.RootGround;
+                prevBits = c.ModelBits & (3 << (f * 2));
+                var hh = probe.Sample(1 + f * 2, aw, pos.Y, agree);
+                heelModel = probe.Replaced && float.IsFinite(hh.Height);
+                var tt = probe.Sample(2 + f * 2, tw, pos.Y, agree);
+                toeModel = probe.Replaced && float.IsFinite(tt.Height);
+                // 粘滞：上一帧这一端用的是模型踏面，这一帧碰撞与模型只差一点（≤ agree，没触发替换）→ 继续用模型，
+                // 不在「碰撞 ↔ 模型」之间逐帧来回翻（每翻一次脚就跳 2 cm，膝盖跟着抽一下）。
+                if (!heelModel && (prevBits & (1 << (f * 2))) != 0 && float.IsFinite(colHeel)
+                    && probe.ModelAt(aw.X, aw.Z, colHeel, out var mh, out var mn) && MathF.Abs(mh - colHeel) <= 0.08f)
+                {
+                    heelModel = true; hh = new TerrainHit(mh, mn);
+                }
+                if (!toeModel && (prevBits & (2 << (f * 2))) != 0 && float.IsFinite(colToe)
+                    && probe.ModelAt(tw.X, tw.Z, colToe, out var mt, out var mn2) && MathF.Abs(mt - colToe) <= 0.08f)
+                {
+                    toeModel = true; tt = new TerrainHit(mt, mn2);
+                }
+                if (heelModel) { gh = hh.Height; nrm = hh.Normal; }
+                if (toeModel) { gt = tt.Height; if (!heelModel) nrm = tt.Normal; }
+                // 站定时模型踏面短暂不可用（块在重建 / 附近部件未读完把整片答案挡住 / 脚下圆区还没读完）：
+                // 先保持上一帧读数一会儿（最长 2.5 s），不要掉回碰撞平面又跳回来 —— 站在绳索圈里那种
+                // 「左腿每隔几秒完全升起再沉下去」就是这里掉回碰撞平面造成的。身体高度变了（升降台/传送）就立刻放弃保持。
+                if (calm && prevBits != 0 && !heelModel && !toeModel && c.HaveFused[f] && float.IsFinite(c.FusedHeel[f]))
+                {
+                    if (c.ModelHold[f] <= 0f || !float.IsFinite(c.ModelHoldY[f]))
+                    {
+                        c.ModelHoldY[f] = pos.Y; c.ModelHoldG[f] = c.RootGround; c.ModelHoldXZ[f] = new Vector2(pos.X, pos.Z);
+                    }
+                    // 站着不动、脚下根地面和身体高度都没变：模型层只是暂时读不到/被挡，就一直保持上一帧读数，
+                    // 不回到碰撞平面（否则站在绳索圈里左腿会每隔几秒升起再沉下去）。
+                    // 身体高度、根地面或水平位置变了（升降台、传送、被推动）就立刻放弃保持。
+                    var movedXZ = Vector2.Distance(c.ModelHoldXZ[f], new Vector2(pos.X, pos.Z));
+                    var groundMoved = !float.IsFinite(c.RootGround) || MathF.Abs(c.RootGround - c.ModelHoldG[f]) > 0.06f;
+                    if (MathF.Abs(pos.Y - c.ModelHoldY[f]) > 0.06f || groundMoved || movedXZ > 0.15f) c.ModelHold[f] = 100f;
+                    else c.ModelHold[f] = MathF.Min(c.ModelHold[f] + dt, 50f);
+                    if (c.ModelHold[f] < 100f) heldFoot = true;
+                }
+                if (heelModel || toeModel) { c.ModelHold[f] = 0f; c.ModelHoldY[f] = float.NaN; c.ModelHoldG[f] = float.NaN; }
             }
-            if (f == 0 && DebugLift != 0f && float.IsFinite(gh)) gh += DebugLift;
-            var hw = ToWorld(skel, H[f]);
+            else c.ModelHold[f] = 0f;
+
+            var modelUsed = heelModel || toeModel;
+            var span = Horizontal(tw - aw);
+            if (heldFoot)
+            {
+                // 模型暂时不可用：沿用上一帧融合读数，不参与下面的仲裁/滤波。
+                modelUsed = false;
+                srcBits |= prevBits;
+            }
+            else if (modelUsed)
+            {
+                // 只有一端拿到模型高度时，用模型法线沿脚掌方向外推另一端（保持同一坡面），不要拍平成水平。
+                var dirH = tw - aw; dirH.Y = 0f;
+                var spanLen = dirH.Length();
+                var riseAlong = spanLen > 1e-4f ? LegIk.SideRise(nrm, dirH / spanLen) * spanLen : 0f;
+                if (!float.IsFinite(riseAlong)) riseAlong = 0f;
+                if (!heelModel && float.IsFinite(gt)) gh = gt - riseAlong;
+                if (!toeModel && float.IsFinite(gh)) gt = gh + riseAlong;
+                if (!float.IsFinite(gh)) gh = gt;
+                if (!float.IsFinite(gt)) gt = gh;
+                // 同一张坡面：两端高差与法线坡度一致（而不是横跨两级踏面）→ 允许按真实坡度俯仰（同精确网格，上限 43°）；
+                // 跨踏面则留给 FootPlan 的「趾高出一截 → 整只脚抬到高踏面、俯仰归零」。
+                if (float.IsFinite(gh) && float.IsFinite(gt) && spanLen > 0.04f)
+                    slopeOk = MathF.Abs((gt - gh) - riseAlong) <= MathF.Max(0.012f, 0.12f * spanLen);
+            }
+            if (!heldFoot)
+            {
+                if (LowGround && c.RootFallback && f == c.SupportPinned)
+                {
+                    gh = c.RootGround;
+                    gt = c.RootGround;
+                    modelUsed = heelModel = toeModel = false;
+                    slopeOk = false;
+                }
+                if (f == 0 && DebugLift != 0f && float.IsFinite(gh)) gh += DebugLift;
+                if (heelModel) srcBits |= 1 << (f * 2);
+                if (toeModel) srcBits |= 2 << (f * 2);
+            }
+
+            // 站定防抖：原始读数（不论来自哪一层）在站定时先过 5 帧中值滤波 —— 模型块重建、精确网格换簇、
+            // 射线擦边造成的 1~2 帧尖峰直接被吃掉；滤波后的目标按 0.75 m/s 滑过去（12 cm 约 0.16 s 到位，
+            // 不再像旧版 0.30 m/s 那样肉眼可见地「慢慢从模型里升起来」）。走起来（不 calm）绕过滤波直接跟。
+            if (heldFoot)
+            {
+                gh = c.FusedHeel[f]; gt = c.FusedToe[f];
+            }
+            else if (!c.HaveFused[f])
+            {
+                c.FusedHeel[f] = gh; c.FusedToe[f] = gt; c.HaveFused[f] = true;
+                SeedRaw(c, f, gh, gt);
+            }
+            else if (calm && dt > 0f)
+            {
+                if (float.IsFinite(gh) && float.IsFinite(gt))
+                {
+                    var off = f * Chara.FuseWindow;
+                    c.RawAt[f] = (c.RawAt[f] + 1) % Chara.FuseWindow;
+                    c.RawHeel[off + c.RawAt[f]] = gh; c.RawToe[off + c.RawAt[f]] = gt;
+                    if (c.RawCount[f] < Chara.FuseWindow) c.RawCount[f]++;
+                }
+                if (c.RawCount[f] >= Chara.FuseWindow)
+                {
+                    var mh2 = Median5(c.RawHeel, f * Chara.FuseWindow);
+                    var mt2 = Median5(c.RawToe, f * Chara.FuseWindow);
+                    var slew = (0.75f + 11.25f * LegIk.SmoothStep(0.05f, 0.25f, mv)) * dt;
+                    gh = float.IsFinite(mh2) && float.IsFinite(c.FusedHeel[f]) ? MoveTowards(c.FusedHeel[f], mh2, slew) : c.FusedHeel[f];
+                    gt = float.IsFinite(mt2) && float.IsFinite(c.FusedToe[f]) ? MoveTowards(c.FusedToe[f], mt2, slew) : c.FusedToe[f];
+                }
+                else
+                {
+                    gh = c.FusedHeel[f]; gt = c.FusedToe[f];
+                }
+                if (float.IsFinite(gh)) c.FusedHeel[f] = gh;
+                if (float.IsFinite(gt)) c.FusedToe[f] = gt;
+            }
+            else
+            {
+                // 走起来：滑窗用最新读数重置，直接跟随。
+                SeedRaw(c, f, gh, gt);
+                if (float.IsFinite(gh)) c.FusedHeel[f] = gh;
+                if (float.IsFinite(gt)) c.FusedToe[f] = gt;
+                gh = float.IsFinite(gh) ? c.FusedHeel[f] : float.NaN;
+                gt = float.IsFinite(gt) ? c.FusedToe[f] : float.NaN;
+            }
+            if (!float.IsFinite(gh) || !float.IsFinite(gt)) c.HaveFused[f] = false;
+
             var l1 = Vector3.Distance(H[f], K[f]) * sy;
             var l2 = Vector3.Distance(K[f], A[f]) * sy;
 
@@ -2067,23 +2451,54 @@ internal sealed unsafe partial class FootIk : IDisposable
                 Valid = c.HaveRays && float.IsFinite(gh),
                 GHeel = gh,
                 GToe = gt,
-                Span = Horizontal(tw - aw),
+                Span = span,
                 Up = (A[f].Y - map.StandAnkle) / map.LegLength,
                 Speed = c.FootSpeed[f],
                 HipDy = hw.Y - aw.Y,
                 HipDh = Horizontal(aw - hw),
                 LegLen = l1 + l2,
                 MinReach = MathF.Abs(l1 - l2),
-                Side = RollStrength > 0f ? SideOf(c.Normal[1 + f * 2], tw - aw) : 0f,
-                NormalY = float.IsFinite(c.Normal[1 + f * 2].Y) && c.Normal[1 + f * 2].Y > 0.001f
-                    ? c.Normal[1 + f * 2].Y : 1f,
-                Exact = c.ExactUsed && c.ExactFootOk[f],
+                Side = RollStrength > 0f ? SideOf(nrm, tw - aw) : 0f,
+                NormalY = float.IsFinite(nrm.Y) && nrm.Y > 0.001f ? nrm.Y : 1f,
+                // 模型踏面不是同一张平面（脚可能横跨两级踏面）：交给 Kinesis FootPlan.Ground 的
+                // 「趾高出一大截 → 整只脚抬到高踏面、俯仰归零」规则；两端都来自旧层且精确脚有效时才用精确斜面俯仰。
+                Exact = !heldFoot && ((c.ExactUsed && c.ExactFootOk[f] && !modelUsed) || (modelUsed && slopeOk)),
+                // 这只脚的踏面来自可视模型层（含站定保持的模型读数）：FootPlan 站定沉身要用。
+                Model = (srcBits & (3 << (f * 2))) != 0,
             };
         }
 
+        c.ModelBits = srcBits;
+
+        // ── Kinesis 台阶路径（StepState）：把 Position.Y 的逐级跳变拟合成平滑爬升/飞越偏移 stair ──
+        var eligible = c.Eligible && c.HaveRays;
+        // Kinesis 的 gait.Near 是「未来 0.12 s 的水平位移」（speed × 0.12），不是速度；StairFoot 里会再 /0.12 还原成速度。
+        var gait = c.Gait.Update(padS[0], padS[1], c.Vel * 0.12f, c.Speed, walking, mv, dt);
+        // grounded 用相对根平面的动画抬脚量（见上），且不含 ExactFootOk 强制抬脚那一下：精确网格换簇时脚垫不会被瞬间顶到
+        // LiftPad，修正量不会跟着掉一截；再经 40 ms 低通，阈值附近抖动也不会让膝盖一抽一抽。
+        var padGMin = float.IsFinite(padGroundS[0]) && float.IsFinite(padGroundS[1]) ? MathF.Min(padGroundS[0], padGroundS[1]) : float.NaN;
+        var groundedRaw = float.IsFinite(padGMin) ? 1f - LegIk.SmoothStep(StairTune.GroundLo, StairTune.GroundHi, padGMin) : 1f;
+        if (dt > 0f)
+        {
+            if (!c.HaveGrounded) { c.GroundedS = groundedRaw; c.HaveGrounded = true; }
+            else c.GroundedS += (groundedRaw - c.GroundedS) * StairMath.Damp(dt, 0.04f);
+        }
+        var grounded = c.GroundedS;
+        var stairOpt = new TerrainOptions
+        {
+            Ik = eligible,
+            Walk = walking,
+            Stairs = StairsOn && eligible,
+            MaxStep = StairTune.MaxStep,
+            Settle = StairTune.Settle,
+        };
+        // StepState 内部有 grade*dx/dt，dt=0（同一帧第二次回调）时跳过路径更新，避免除零。
+        var stair = StairsOn && dt > 0f ? c.Path.Update(pos, external, dt, stairOpt, probe, gait) : 0f;
+        if (!float.IsFinite(stair)) stair = 0f;
+
         var inp = new FootPlan.Input
         {
-            Eligible = c.Eligible && c.HaveRays,
+            Eligible = eligible,
             SpeedWeight = c.SpeedWeight,
             Moving = mv,
             InPlace = c.Moving < 0.15f,
@@ -2091,9 +2506,9 @@ internal sealed unsafe partial class FootIk : IDisposable
             RootGrounded = !c.RootFallback,
             GRootSeen = RootSeen ? c.GroundSeen : float.NaN,
             Roll = RollStrength,
-            // 台阶平滑已拆出（Slk 不包含 Steps）：X / Applied 恒为 0。
-            X = 0f,
-            Applied = 0f,
+            // 台阶路径偏移交给 FootPlan 一起扣掉（拆出台阶平滑后这里曾恒为 0）。
+            X = stair,
+            Applied = stair,
             MaxLift = MaxLiftFactor * legW,
             MaxDrop = MaxDropFactor * legW,
             Dt = dt,
@@ -2105,7 +2520,14 @@ internal sealed unsafe partial class FootIk : IDisposable
         c.Plan.LowReachTime = LowReachTime;
         c.Plan.Tune = planTuning;
         c.Plan.Update(inp, out var plan);
-        var poseShift = float.IsFinite(c.Plan.Drop) ? c.Plan.Drop : 0f;
+
+        // ── Kinesis TerrainPose 组合段 ──
+        // Shift = 台阶路径偏移 + 爬坡骨盆下沉(弹簧) + Drop × grounded × (1 - 台阶飞越权重)
+        var flight = StairsOn ? c.Path.Weight : 0f;
+        var clearance = eligible && walking ? -StairTune.PelvisClear * legW * Math.Clamp(MathF.Abs(c.Path.Slope) * 2f, 0f, 1f) : 0f;
+        LegIk.Spring(ref c.Pelvis, ref c.PelvisV, clearance * flight, 4.74f / MathF.Max(StairTune.PelvisTime, 0.02f), dt);
+        var poseShift = stair + c.Pelvis + (float.IsFinite(c.Plan.Drop) ? c.Plan.Drop : 0f) * grounded * (1f - flight);
+        if (!float.IsFinite(poseShift)) poseShift = 0f;
         c.VisualDrop = poseShift;
         if (o == player)
         {
@@ -2116,6 +2538,21 @@ internal sealed unsafe partial class FootIk : IDisposable
             LastDropSpec = c.Plan.DropNote();
             LastW = c.Plan.W;
             LastDrawOffset = o->DrawOffset.Y;
+            LastStair = stair;
+            LastFlight = flight;
+            LastGrade = c.Path.Slope;
+            LastPelvis = c.Pelvis;
+            LastPinnedL = c.Stance[0].Pinned;
+            LastPinnedR = c.Stance[1].Pinned;
+            LastPadL = padS[0];
+            LastPadR = padS[1];
+            LastGrounded = grounded;
+            LastStepPlants = c.Stance[0].Plants + c.Stance[1].Plants;
+            LastStepPredictions = c.Stance[0].Predictions + c.Stance[1].Predictions;
+            LastWorldUses = worldUses;
+            LastTreadHeelL = feetIn[0].GHeel; LastTreadToeL = feetIn[0].GToe;
+            LastTreadHeelR = feetIn[1].GHeel; LastTreadToeR = feetIn[1].GToe;
+            LastSrcBits = srcBits;
         }
         if (c.Plan.W > 0f) PlanActive++;
         if (mv > 0.5f && c.Plan.W > 0.5f) walkingNow++;
@@ -2141,6 +2578,8 @@ internal sealed unsafe partial class FootIk : IDisposable
         }
 
         var waistR = map.Waist > 0 && map.Waist < map.Count ? Q(mp[map.Waist].Rotation) : Quaternion.Identity;
+        var rootRot = N(t.Rotation);
+        if (o == player) { LastReachClampL = LastReachClampR = false; LastReachGapL = LastReachGapR = 0f; }
 
         for (var f = 0; f < 2; f++)
         {
@@ -2157,19 +2596,48 @@ internal sealed unsafe partial class FootIk : IDisposable
 
             // Kinesis-style ankle correction spring: avoids folding a knee by a whole step in one frame.
             LegIk.Spring(ref c.Corr[f], ref c.CorrV[f], rawShift, 4.74f / AnkleSpring, dt);
-            var shift = c.Corr[f];
-            if (MathF.Abs(shift) < MinShift && MathF.Abs(pitch) < MinPitch && MathF.Abs(side) < MinSide) continue;
+            // 脚垫离地（grounded 淡出）时，垂直修正与俯仰/侧倾一起收回（Kinesis TerrainPose）。
+            var shift = c.Corr[f] * grounded;
+            pitch *= grounded;
+            side *= grounded;
+            Vector3 adjust = new(0f, shift, 0f);
+            if (StairsOn)
+            {
+                // 逐脚钉真实踏面 / 摆动时预测下一级踏面 / 水平锚点牵引（Kinesis StairFoot）。
+                var step = c.Stance[f];
+                var extra = step.Solve(f, pos, awS[f], twS[f], hwS[f], sy, feetIn[f], c.Path, poseShift, dt, gait, probe);
+                if (DebugBoost > 1f) extra *= DebugBoost;
+                var w = step.Weight;
+                adjust = Vector3.Lerp(adjust, extra, w);
+                pitch *= 1f - w;
+                side *= 1f - w;
+            }
+            if (adjust.LengthSquared() < 1e-6f && MathF.Abs(pitch) < MinPitch && MathF.Abs(side) < MinSide) continue;
             ShiftSignificant++;
 
             var fwd = Tt[f] - A[f];
             fwd.Y = 0f;
-            var target = A[f] + new Vector3(0f, shift / sy, 0f);
-            // Knee direction: use the animated bend plane when well defined, else the waist facing.
+            // 世界空间修正量（Y 抬落 + StairFoot 的水平牵引）→ 模型空间：逆根旋转、除以根缩放。
+            var target = A[f] + Vector3.Transform(adjust, Quaternion.Conjugate(rootRot)) / sy;
+            // Knee direction: animated bend plane when well defined, blended into the waist facing as the leg straightens.
+            // 硬阈值（bend² > 0.0004）在腿快伸直时会在两帧之间把膝盖甩到另一边（"膝盖抽一下"）；改成按 bend 长度平滑混合。
             var axis = A[f] - H[f];
             var leg = K[f] - H[f];
             var bend = leg - axis * (Vector3.Dot(leg, axis) / MathF.Max(axis.LengthSquared(), 1e-7f));
-            var facing = bend.LengthSquared() > 0.0004f ? Vector3.Normalize(bend) : Vector3.Transform(map.Forward, waistR);
-            if (!LegIk.Solve(H[f], K[f], A[f], target, facing, out var q1, out var q2, out _, out _, SoftKnee)) continue;
+            var bendLen = bend.Length();
+            var waistFwd = Vector3.Transform(map.Forward, waistR);
+            var wBend = LegIk.SmoothStep(0.015f, 0.05f, bendLen);
+            var facing = wBend <= 0f || bendLen < 1e-6f
+                ? waistFwd
+                : Vector3.Normalize(Vector3.Lerp(waistFwd, bend / bendLen, wBend));
+            if (!(facing.LengthSquared() > 1e-8f) || !float.IsFinite(facing.X + facing.Y + facing.Z)) facing = waistFwd;
+            if (!LegIk.Solve(H[f], K[f], A[f], target, facing, out var q1, out var q2, out var reached, out var clamped, SoftKnee)) continue;
+            if (o == player)
+            {
+                var gap = Vector3.Distance(reached, target) * sy;
+                if (f == 0) { LastReachClampL = clamped; LastReachGapL = float.IsFinite(gap) ? gap : 0f; }
+                else { LastReachClampR = clamped; LastReachGapR = float.IsFinite(gap) ? gap : 0f; }
+            }
 
             var total = q2 * q1;
             TurnEdit(c, map, mp, f * 5 + 0, map.Thigh[f], Quaternion.Identity, q1);
@@ -2180,7 +2648,7 @@ internal sealed unsafe partial class FootIk : IDisposable
                 TurnEdit(c, map, mp, f * 5 + 3, map.SkirtF[f], Quaternion.Identity, Quaternion.Slerp(Quaternion.Identity, q1, skirtFollow));
                 TurnEdit(c, map, mp, f * 5 + 4, map.SkirtS[f], Quaternion.Identity, Quaternion.Slerp(Quaternion.Identity, q1, skirtFollow * SkirtSecond));
             }
-            if (MathF.Abs(shift) > largestLift) largestLift = MathF.Abs(shift);
+            if (MathF.Abs(adjust.Y) > largestLift) largestLift = MathF.Abs(adjust.Y);
         }
 
         EaseCorrections(c, dt, mv);
@@ -2269,6 +2737,7 @@ internal sealed unsafe partial class FootIk : IDisposable
     {
         active = false;
         Release();
+        try { world?.Stop(); } catch { }
         try { hook?.Disable(); } catch (Exception ex) { Plugin.Log.Error(ex, "[Slk] 足部IK: 关闭钩子失败"); }
         try { hook?.Dispose(); } catch { }
         hook = null;

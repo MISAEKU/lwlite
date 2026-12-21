@@ -171,4 +171,36 @@ public sealed class DevTuning
     public float MeshTinyHeight = 0.03f;
     /// <summary>收集失败后的冷却帧数。原 RefreshExactMesh 里写死的 15。</summary>
     public float MeshFailCooldown = 15f;
+
+    // ══ 精确踩台阶（Kinesis StepState / StairFoot 移植，默认 = Kinesis 常量） ══
+
+    /// <summary>台阶路径允许的最大单帧高度变化 / 偏移上限（米）。Kinesis TerrainOptions.MaxStep = 0.75。</summary>
+    public float StairMaxStep = 0.75f;
+    /// <summary>台阶路径垂直偏移弹簧的稳定时间（秒）。Kinesis TerrainOptions.Settle = 0.25。</summary>
+    public float StairSettle = 0.25f;
+    /// <summary>路径剖面重扫的最小间隔（秒）。Kinesis StepState 写死 .105。</summary>
+    public float StairScanInterval = 0.105f;
+    /// <summary>踩实判定：脚垫高度低于此值才允许钉住踏面（米）。Kinesis StairFoot 写死 .021。</summary>
+    public float StairPinPad = 0.021f;
+    /// <summary>摆动判定：脚垫高度高于此值才进入抬脚/下一级踏面预测（米）。Kinesis 写死 .012。</summary>
+    public float StairSwingPad = 0.012f;
+    /// <summary>抬脚复位阈值：脚垫高过此值视为已离地，重置预测（米）。Kinesis 写死 .046。</summary>
+    public float StairLiftPad = 0.046f;
+    /// <summary>grounded 淡出起点（米）：脚垫高于此开始收回落脚修正。Kinesis TerrainPose 写死 .028。</summary>
+    public float StairGroundLo = 0.028f;
+    /// <summary>grounded 淡出终点（米）：脚垫高于此完全视为腾空。Kinesis 写死 .105。</summary>
+    public float StairGroundHi = 0.105f;
+    /// <summary>钉住时世界锚点允许的最大水平牵引（米，再乘体型）。Kinesis 写死 .042。</summary>
+    public float StairAnchorLimit = 0.042f;
+    /// <summary>爬坡时骨盆下沉弹簧的稳定时间（秒）。Kinesis TerrainPose 写死 .17。</summary>
+    public float StairPelvisTime = 0.17f;
+    /// <summary>爬坡时骨盆下沉量 = 此系数 × 腿长（Kinesis 写死 .034）。</summary>
+    public float StairPelvisClear = 0.034f;
+    /// <summary>走路步态周期缺省值（秒/整周期）。Kinesis 名义值 64/60。</summary>
+    public float StairWalkPeriod = 1.0667f;
+    /// <summary>跑步步态周期缺省值（秒/整周期）。Kinesis 名义值 40/60。</summary>
+    public float StairRunPeriod = 0.6667f;
+
+    /// <summary>Kinesis TerrainOptions.Models：用场景可视模型（WorldGround）取真实踏面，替换碰撞斜坡读数。关 = 退回只打碰撞射线（楼梯会被当斜坡）。</summary>
+    public bool StairModels = true;
 }

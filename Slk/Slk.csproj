@@ -1,4 +1,4 @@
-<Project Sdk="Microsoft.NET.Sdk">
+﻿<Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
     <TargetFramework>net10.0-windows</TargetFramework>
@@ -9,12 +9,12 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <AssemblyName>Slk</AssemblyName>
     <RootNamespace>Slk</RootNamespace>
-    <Version>0.10.0.0</Version>
-    <AssemblyVersion>0.10.0.0</AssemblyVersion>
-    <FileVersion>0.10.0.0</FileVersion>
+    <Version>0.10.6.0</Version>
+    <AssemblyVersion>0.10.6.0</AssemblyVersion>
+    <FileVersion>0.10.6.0</FileVersion>
     <Company>local</Company>
     <Product>Slk</Product>
-    <Description>Slk 0.10.0: standalone foot IK (split out of lwlite) with live developer tuning.</Description>
+    <Description>Slk 0.10.6: standalone foot IK with Kinesis stair-foot layer (WorldGround model treads + StepState + StairFoot), stand-still body drop onto model treads, and live developer tuning.</Description>
     <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
     <ProduceReferenceAssembly>false</ProduceReferenceAssembly>
     <DebugType>none</DebugType>
@@ -45,6 +45,14 @@
     </Reference>
     <Reference Include="Newtonsoft.Json">
       <HintPath>$(DalamudDevDir)Newtonsoft.Json.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="Lumina">
+      <HintPath>$(DalamudDevDir)Lumina.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="Lumina.Excel">
+      <HintPath>$(DalamudDevDir)Lumina.Excel.dll</HintPath>
       <Private>false</Private>
     </Reference>
     <Reference Include="InteropGenerator.Runtime">

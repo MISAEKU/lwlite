@@ -39,6 +39,8 @@ public sealed class HudWindow : Window
             Line("漏斗", feet.FunnelShort);
             Line("地面 mm", $"根 {Mm(feet.LastGRoot)} · 左 {Mm(feet.LastGHeelL)} · 右 {Mm(feet.LastGHeelR)}");
             Line("修正 mm", $"左 {Mm(feet.LastShiftL)} · 右 {Mm(feet.LastShiftR)} · 权重 {feet.LastW:0.00}");
+            if (cfg.FootIkStairs)
+                Line("台阶", $"路径 {Mm(feet.LastStair)} · 飞越 {feet.LastFlight:0.00} · 坡 {feet.LastGrade:0.00} · 钉 左{(feet.LastPinnedL ? "是" : "否")}右{(feet.LastPinnedR ? "是" : "否")} · 预测 {feet.LastStepPredictions}");
             if (feet.DebugLift != 0f)
                 Warn($"[模拟] 左脚地面被抬高 {feet.DebugLift * 100f:0.#} cm");
             if (feet.KeptOf > 0) Line("写回保持", $"{feet.KeptOk}/{feet.KeptOf}");

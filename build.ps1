@@ -23,17 +23,17 @@ $plugins = @(
     @{
         Id = "LightwardenLite"; Name = "lwlite"; Proj = "LwPlugin.csproj"; Dll = "LightwardenLite.dll"
         BuildDir = "bin\$config"; SnapPrefix = "v"; SrcDirs = @("Game", "Windows")
-        Punchline = "True sun direction and sun shadow map size. No add-on required."
+        Punchline = "True sun direction and sun shadow map size, with per-setting hints, reset buttons and named presets. No add-on required."
         Description = "lwlite: true sun direction (with overcast/dusk lift) and sun shadow map size. Writes only game state, no add-on, no pixels. Foot IK moved to the standalone Slk plugin; step smoothing removed."
-        Changelog = "0.10.0.0 Split: foot IK moved out into the standalone Slk plugin; step smoothing removed. lwlite now keeps only true sun direction and sun shadow map size. Config v16."
+        Changelog = "0.10.1.0 Every setting now carries a plain-language hint (what it affects, what bigger/smaller does) and a per-setting reset button, and named presets can be saved, applied and deleted. 0.10.0.0 Split: foot IK moved out into the standalone Slk plugin; step smoothing removed. lwlite now keeps only true sun direction and sun shadow map size. Config v16."
         Tags = @("lighting", "graphics")
     },
     @{
         Id = "Slk"; Name = "Slk"; Proj = "Slk\Slk.csproj"; Dll = "Slk.dll"
         BuildDir = "Slk\bin\$config"; SnapPrefix = "Slk-v"; SrcDirs = @("Character", "Game", "Windows")
-        Punchline = "Foot IK split out of lwlite, with a live developer tuning panel."
+        Punchline = "Foot IK split out of lwlite, with Kinesis stair-foot layer (visual model treads), slope/uphill/rope-ring fixes, stand-still tread drop and a live developer tuning panel."
         Description = "Slk: standalone foot IK (split from lwlite): local pose write-back, same-frame pelvis drop, ankle correction spring, analytic 2-bone leg IK and exact collision mesh. Developer build with a live-tunable parameter panel (/slk)."
-        Changelog = "0.10.0.0 First standalone release: foot IK split out of lwlite 0.9.x, with the developer live-tuning panel (IK sliders). Step smoothing removed."
+        Changelog = "0.10.6.0 Standing still on a visual model tread inside a staircase (collision ramp floats above the tread) now lowers the pelvis like walking does, so the legs can reach the tread instead of being clamped at the ramp height. 0.10.5.0 Stable model ground: cache baked GroundPieces per model+pose so parts entering/leaving the 4 m reach (other characters moving) reuse them instead of rebuilding; unread parts now block only inside their own world AABB and only when their height range overlaps the foot query (elevated props no longer hide the ground); standing model-hold extended to 2.5 s (released if body height changes) so transient model dropouts no longer snap feet back to the collision plane. 0.10.4.0: uphill airborne fix, model slope pitch, raw-pad grounded, stand-still median filter, sticky model source."
         Tags = @("graphics", "other")
     }
 )

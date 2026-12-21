@@ -1,4 +1,5 @@
 ﻿using System;
+using System.Collections.Generic;
 using Newtonsoft.Json;
 
 namespace LightwardenLite;
@@ -9,6 +10,7 @@ namespace LightwardenLite;
 /// 只保留两项完全独立、只改游戏自己状态的功能：
 ///   1. 真实太阳方向（含阴天/黄昏抬升）；
 ///   2. 太阳阴影图尺寸。
+/// Presets 是用户命名保存的多套设置。
 /// </summary>
 [Serializable]
 public sealed class Configuration : Dalamud.Configuration.IPluginConfiguration
@@ -34,4 +36,7 @@ public sealed class Configuration : Dalamud.Configuration.IPluginConfiguration
     // ── 阴影图尺寸 ─────────────────────────────────────────
     public bool EnableShadowRes = true;
     public int ShadowSunWidth = 3072;
+
+    /// <summary>命名预设：名字 → 一整套设置。旧配置没有这个字段时反序列化后为 null，访问处用 ??= 兜底。</summary>
+    public Dictionary<string, SunPreset> Presets = new();
 }

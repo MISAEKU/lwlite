@@ -29,6 +29,7 @@ public sealed class Plugin : IDalamudPlugin
     [PluginService] internal static IGameInteropProvider GameInterop { get; private set; } = null!;
     [PluginService] internal static ISigScanner SigScanner { get; private set; } = null!;
     [PluginService] internal static IGameGui GameGui { get; private set; } = null!;
+    [PluginService] internal static IDataManager DataManager { get; private set; } = null!;
 
     public const string CommandName = "/slk";
 
@@ -84,6 +85,8 @@ public sealed class Plugin : IDalamudPlugin
 
         try { Feet.Attach(GameInterop, SigScanner); } catch (Exception ex) { Log.Error(ex, "[Slk] 挂接游戏服务失败"); }
 
+        try { Feet.AttachWorld(Log, DataManager); } catch (Exception ex) { Log.Error(ex, "[Slk] 挂接模型地面失败"); }
+
         Framework.Update += OnTick;
 
         Diag.Write("构造完成");
@@ -128,6 +131,8 @@ public sealed class Plugin : IDalamudPlugin
             Feet.LowGround = false;
             Feet.LowReachTime = Config.FootIkLowReachTime;
             Feet.ExactMesh = Config.FootIkExactMesh;
+            Feet.StairsOn = Config.FootIkStairs;
+            Feet.Territory = (ushort)ClientState.TerritoryType;
             Feet.Frame(GameInterop, SigScanner,
                        Config.EnableFootIk && !busy && !ClientState.IsGPosing,
                        Config.FootIkOthers && !busy,

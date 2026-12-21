@@ -144,6 +144,9 @@ internal sealed class FootPlan
         /// <summary>这只脚的地面来自真实碰撞网格的同一支撑面（GHeel/GToe 是同一平面的外推）。
         /// 此时不能再把"脚尖比脚跟低"当成跨平台深低点接管，否则陡坡/楼梯上会把整个人往下拽。</summary>
         public bool Exact;
+        /// <summary>这只脚的踏面来自 WorldGround 可视模型层（不是碰撞面）。楼梯里碰撞斜坡会浮在踏面之上，
+        /// 此时「根平面」不是真正的落脚面，站定也要允许身体下沉去够踏面。</summary>
+        public bool Model;
     }
 
     public struct Input
@@ -398,8 +401,11 @@ internal sealed class FootPlan
                 minRelGround = MathF.Min(minRelGround, Level[f] - inp.GRoot);
                 any = true;
             }
+            // 「够得着」的下沉量：脚底地面比根平面低 rel 时，腿要再往下够 rel，身体就必须沉这么多
+            //（rel - 髋踝高差 + 腿伸直时的髋踝距），否则腿拉直到极限也够不着，LegIk 只能把脚夹在可达边缘。
+            // 原版只在移动（mv>0）时算它；现在站定遇到「模型踏面」时也要用（见下）。
             var walkTarget = 0f;
-            if (mv > 0f)
+            if (any)
             {
                 var anyLeg = false;
                 for (var f = 0; f < 2; f++)
@@ -422,7 +428,13 @@ internal sealed class FootPlan
                 var seenUnder = float.IsFinite(inp.GRootSeen) && float.IsFinite(inp.GRoot)
                     ? Math.Clamp(inp.GRootSeen - inp.GRoot, -Tune.SeenUnderMax, 0f) : 0f;
                 var standGate = any && maxRel - seenUnder > -Tune.StandGate;
-                dropTarget = ((standGate ? reach : 0f) * (1f - mv) + walkTarget * mv) * W;
+                // 站定踩在可视模型踏面上（碰撞斜坡浮在踏面之上）：原版 standGate 只认「脚底地面在根平面 5 cm 内」，
+                // 站定就永远不沉身 → 腿够不到踏面，脚被 LegIk 夹在斜坡高度上虚踩（原地转圈 mv>0 走 walkTarget 沉了身，
+                // 所以转圈时反而踩得准）。踏面来自模型层时，站定也按 walkTarget 沉到「刚好够得着」，
+                // 与 mv=1 的取值相同，停下 / 转圈之间连续不跳变；原 gate 已放行的情况（一只脚在根平面附近）保持原样用 reach。
+                var tread = inp.L.Model || inp.R.Model;
+                var standDrop = standGate ? reach : tread ? walkTarget : 0f;
+                dropTarget = (standDrop * (1f - mv) + walkTarget * mv) * W;
             }
         }
         else
